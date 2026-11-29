@@ -262,6 +262,29 @@ def _shadow_h(alpha: np.ndarray) -> float:
     return float(np.median(cnt)) if len(cnt) else 0.0
 
 
+def _units(f, min_rel: float = 0.25):
+    """Zerlegt eine Zelle in ihre Rahmen-EINHEITEN: zusammenhaengende sichtbare Flaechen (Alpha > Schwelle). Behalten werden
+    Flaechen mit mindestens min_rel der groessten Flaeche; duenne Streifen (Randlinie des Nachbarn) und Reste fallen weg.
+    So wird eine 540-px-Zelle mit zwei Rahmen zu zwei Einheiten, eine mit einem Rahmen und viel leerem Alpha zu einer.
+    Rueckgabe je Einheit: ((rgb, alpha, zone) zugeschnitten, (x0, y0, w, h) in Zellkoordinaten)."""
+    import cv2
+    rgb, alpha, z = f
+    vis = alpha > S.TILE_ALPHA_LEVEL
+    if not vis.any():
+        return []
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(vis.astype(np.uint8), connectivity=8)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    keep = [i + 1 for i, a in enumerate(areas) if a >= min_rel * areas.max()]
+    out = []
+    for l in sorted(keep, key=lambda l: int(stats[l, cv2.CC_STAT_LEFT])):
+        x0, y0 = int(stats[l, cv2.CC_STAT_LEFT]), int(stats[l, cv2.CC_STAT_TOP])
+        w, h = int(stats[l, cv2.CC_STAT_WIDTH]), int(stats[l, cv2.CC_STAT_HEIGHT])
+        sl = (slice(y0, y0 + h), slice(x0, x0 + w))
+        a = np.where(lab[sl] == l, alpha[sl], 0).astype(alpha.dtype)
+        out.append(((rgb[sl], a, z[sl]), (x0, y0, w, h)))
+    return out
+
+
 def _soft_share(alpha: np.ndarray) -> float:
     """Anteil sichtbarer Pixel mit weichem Alpha (< 128): Schatten, Glow, weiche Kante. Schatten vs. kein Schatten."""
     vis = alpha > S.TILE_ALPHA_LEVEL
@@ -303,7 +326,7 @@ def _extra_visible(fa, fb, sx: int, sy: int) -> tuple[int, int]:
     return int(len(va) + len(vb)), mx
 
 
-def _content_compare(tfe, tsz, csz, soft, shadow, tol: int):
+def _content_compare(tfe, tsz, csz, soft, shadow, tol: int, ugrp=None):
     """Vergleich auf dem zugeschnittenen sichtbaren Inhalt: Gruppen, deren Inhaltsgroesse um hoechstens tol px
     abweicht (die Zellgroesse darf beliebig verschieden sein, z. B. 540x88 mit leerer rechter Haelfte gegen 270x88).
     Bester Versatz nach Alpha-Silhouette, danach Farbvergleich auf in beiden gemessenen Pixeln."""
@@ -312,6 +335,8 @@ def _content_compare(tfe, tsz, csz, soft, shadow, tol: int):
     for ai, i in enumerate(keys):
         for j in keys[ai + 1:]:
             a, b = tsz[i], tsz[j]
+            if ugrp is not None and ugrp[i] == ugrp[j]:
+                continue                                       # zwei Rahmen derselben Zelle
             if abs(a[0] - b[0]) > tol or abs(a[1] - b[1]) > tol or (a == b and csz[i] == csz[j]):
                 continue                                       # gleiche Zellgroesse + gleicher Inhalt: macht der Gate/fit-merge
             best = None
@@ -480,22 +505,28 @@ def build(run: Path, ranking: Path | None, ranker: Path | None, out: Path, top: 
                      f'<a href="#s{b[0]}x{b[1]}">{b[0]}×{b[1]}</a> ({len(by_size[b])} Gr.)</li>')
 
     D, cand = [], 0
-    tfe, tsz, tbb, soft, csz = {}, {}, {}, {}, {}
+    tfe, tsz, tbb, soft, csz, ugrp, ulab, ucnt = {}, {}, {}, {}, {}, {}, {}, {}
+    u = 0
     for k, fm in enumerate(frames):
-        t = _trim(fm)
-        if t is None:
-            continue
-        tfe[k], bb = t
-        tbb[k], tsz[k], csz[k] = bb[:2], bb[2:], groups[k][0].size
-        soft[k] = _soft_share(tfe[k][1])
+        parts = _units(FD._features(fm))
+        for pi, (feat, bb) in enumerate(parts):
+            tfe[u], tbb[u], tsz[u] = feat, bb[:2], bb[2:]
+            csz[u], ugrp[u], ucnt[u] = groups[k][0].size, k, len(groups[k])
+            ulab[u] = label[k] + (f".{pi + 1}" if len(parts) > 1 else "")
+            soft[u] = _soft_share(feat[1])
+            u += 1
+    n_split = len({ugrp[x] for x in ugrp if sum(1 for y in ugrp.values() if y == ugrp[x]) > 1})
+    print(f"Einheiten: {len(groups)} Gruppen -> {len(tfe)} Rahmen-Einheiten ({n_split} Gruppen mit mehreren Rahmen in der Zelle "
+          f"aufgeteilt; duenne Streifen und Reste, z. B. Randlinie des Nachbarn, ignoriert)")
+    lab2u = {v: k for k, v in ulab.items()}
     colour = {k: _rim_colour(tfe[k]) for k in tfe}
     shadow = {k: _shadow_h(tfe[k][1]) for k in tfe}
-    nb = _content_compare(tfe, tsz, csz, soft, shadow, tol)
+    nb = _content_compare(tfe, tsz, csz, soft, shadow, tol, ugrp)
     hist = {}
     for v in shadow.values():
         hist[int(round(v))] = hist.get(int(round(v)), 0) + 1
     print("Schatten unter dem Asset (Hoehe in px -> Anzahl Gruppen): " + ", ".join(f"{k}px: {v}" for k, v in sorted(hist.items())))
-    flat = [f"{label[k]} ({groups[k][0].size[0]}x{groups[k][0].size[1]})" for k, v in sorted(shadow.items()) if v <= 1]
+    flat = [f"{ulab[k]} ({csz[k][0]}x{csz[k][1]})" for k, v in sorted(shadow.items()) if v <= 1]
     print(f"   ohne Schatten (<= 1 px), {len(flat)} Gruppen: " + ", ".join(flat[:40]) + (" ..." if len(flat) > 40 else ""))
 
     def is_good(r) -> bool:
@@ -516,8 +547,8 @@ def build(run: Path, ranking: Path | None, ranker: Path | None, out: Path, top: 
     for spec in (content_pairs or []):
         try:
             la, lb = [x.strip() for x in spec.split(":")]
-            ci, cj = label.index(la), label.index(lb)
-        except ValueError:
+            ci, cj = lab2u[la], lab2u[lb]
+        except (ValueError, KeyError):
             print(f"--content-pairs {spec}: Label nicht gefunden (Labels gelten nur fuer genau diese Flags)")
             continue
         hit = next((r for r in nb if {r["i"], r["j"]} == {ci, cj}), None)
@@ -532,14 +563,14 @@ def build(run: Path, ranking: Path | None, ranker: Path | None, out: Path, top: 
                    and abs(r["soft"][0] - r["soft"][1]) <= 0.03)
     n_good = sum(1 for r in nb if is_good(r))
     n_novel = sum(1 for r in nb if is_good(r) and novel(r))
-    print(f"Inhaltsvergleich (zugeschnitten auf sichtbare Pixel, Inhalt +-{tol} px): {len(nb)} Gruppenpaare, "
+    print(f"Inhaltsvergleich (zugeschnitten auf sichtbare Pixel, Inhalt +-{tol} px): {len(nb)} Einheitenpaare, "
           f"{n_good} gleicher Rahmen, davon {n_novel} mit Zellgroessen-Unterschied > {tol} px (z. B. 540 gegen 270 breit); "
           f"weitere {n_bright} gleiche Form nur mit anderer Helligkeit (Hauptkanal-Gain ausserhalb {DOM_GAIN_MIN}..{DOM_GAIN_MAX}: getrennt)")
     if _ZSTAT["cells"]:
         print(f"Zone: bei {_ZSTAT['fallback']} von {_ZSTAT['cells']} Zellen Fallback auf alle Kandidaten "
               f"(--zone-methods hat den Text dort nicht angefasst)")
 
-    fparent = list(range(len(groups)))
+    fparent = list(range(len(tfe)))
 
     def ffind(x: int) -> int:
         while fparent[x] != x:
@@ -551,27 +582,35 @@ def build(run: Path, ranking: Path | None, ranker: Path | None, out: Path, top: 
         if is_good(r):
             fparent[ffind(r["i"])] = ffind(r["j"])
     fam: dict[int, list[int]] = {}
-    for k in range(len(groups)):
+    for k in range(len(tfe)):
         fam.setdefault(ffind(k), []).append(k)
-    multi = sorted((v for v in fam.values() if len(v) > 1), key=lambda v: -sum(len(groups[k]) for k in v))
-    n_single = sum(1 for g in groups if len(g) == 1)
-    n_single_in = sum(1 for v in multi for k in v if len(groups[k]) == 1)
-    print(f"Familien (gleicher sichtbarer Inhalt, Zuschnitt egal): {len(groups)} Gruppen -> "
-          f"{len(fam)} Familien; Einzelzellen-Gruppen {n_single}, davon in einer Familie: {n_single_in}")
+    multi = sorted((v for v in fam.values() if len(v) > 1), key=lambda v: -sum(ucnt[k] for k in v))
+    n_single = sum(1 for k in tfe if ucnt[k] == 1)
+    n_single_in = sum(1 for v in multi for k in v if ucnt[k] == 1)
+    print(f"Familien (gleicher sichtbarer Inhalt, Zuschnitt egal): {len(tfe)} Rahmen-Einheiten -> "
+          f"{len(fam)} Familien; Einzelzellen-Einheiten {n_single}, davon in einer Familie: {n_single_in}")
     for v in multi[:15]:
-        sz = sorted({groups[k][0].size for k in v})
-        print(f"   Familie: {sum(len(groups[k]) for k in v)} Zellen, {len(v)} Gruppen, Zellgroessen {sz[0][0]}x{sz[0][1]}..{sz[-1][0]}x{sz[-1][1]}: "
-              + ", ".join(f"{label[k]}{colour.get(k, '')} s{shadow.get(k, 0):.0f}" for k in v[:8]) + (" ..." if len(v) > 8 else ""))
+        sz = sorted({csz[k] for k in v})
+        print(f"   Familie: {sum(ucnt[k] for k in v)} Zellen, {len(v)} Einheiten, Zellgroessen {sz[0][0]}x{sz[0][1]}..{sz[-1][0]}x{sz[-1][1]}: "
+              + ", ".join(f"{ulab[k]}{colour.get(k, '')} s{shadow.get(k, 0):.0f}" for k in v[:8]) + (" ..." if len(v) > 8 else ""))
     (out / "families.json").write_text(json.dumps({
         "tol": tol,
-        "families": [{"groups": [{"label": label[k], "cell_size": list(groups[k][0].size),
-                                  "content_bbox": [*tbb[k], *tsz[k]] if k in tbb else None,
-                                  "members": [f"{m.image}#r{m.region}" for m in groups[k]]} for k in v]} for v in multi],
+        "families": [{"units": [{"label": ulab[k], "group": label[ugrp[k]], "cell_size": list(csz[k]),
+                                 "content_bbox": [*tbb[k], *tsz[k]],     # (x0, y0, w, h) in Zellkoordinaten
+                                 "members": [f"{m.image}#r{m.region}" for m in groups[ugrp[k]]]} for k in v]} for v in multi],
         # dx/dy: Koordinate in Zelle B = Koordinate in Zelle A + (dx, dy)  (inkl. Zuschnitt-Ursprung beider Gruppen)
-        "edges": [{"a": label[r["i"]], "b": label[r["j"]], "dx": r["sx"] + tbb[r["j"]][0] - tbb[r["i"]][0],
+        "edges": [{"a": ulab[r["i"]], "b": ulab[r["j"]], "dx": r["sx"] + tbb[r["j"]][0] - tbb[r["i"]][0],
                    "dy": r["sy"] + tbb[r["j"]][1] - tbb[r["i"]][1],
                    "extra_px": r["extra"][0], "extra_alpha_max": r["extra"][1]} for r in nb if is_good(r)],
     }, indent=1, ensure_ascii=False), encoding="utf-8")
+    fam_idx = {k: -1 for k in tfe}
+    for n_f, v in enumerate(multi):
+        for k in v:
+            fam_idx[k] = n_f
+    (out / "units.json").write_text(json.dumps([
+        {"label": ulab[k], "group": label[ugrp[k]], "cell_size": list(csz[k]), "content_bbox": [*tbb[k], *tsz[k]],
+         "colour": colour[k], "shadow": shadow[k], "family": fam_idx[k],
+         "members": [f"{m.image}#r{m.region}" for m in groups[ugrp[k]]]} for k in sorted(tfe)], indent=1, ensure_ascii=False), encoding="utf-8")
     shown = nb[:60]
     for n, r in enumerate(shown, 1):
         i, j, ft = r["i"], r["j"], r["fit"]
@@ -589,13 +628,13 @@ def build(run: Path, ranking: Path | None, ranker: Path | None, out: Path, top: 
         sa, sb, ta, tb = csz[i], csz[j], tsz[i], tsz[j]
         fts = f"{ft[0]} → {ft[1]} (p90 {ft[2]}), Helligkeit x{ft[6]}, {ft[5]} px" if ft else "zu wenige gemessene Pixel"
         dx, dy = r["sx"] + tbb[j][0] - tbb[i][0], r["sy"] + tbb[j][1] - tbb[i][1]
-        print(f"  N{n:02d}. {label[i]} ({len(groups[i])}) Zelle {sa[0]}x{sa[1]} Inhalt {ta[0]}x{ta[1]} | "
-              f"{label[j]} ({len(groups[j])}) Zelle {sb[0]}x{sb[1]} Inhalt {tb[0]}x{tb[1]}  Versatz x{dx} y{dy}  "
+        print(f"  N{n:02d}. {ulab[i]} ({ucnt[i]}) Zelle {sa[0]}x{sa[1]} Inhalt {ta[0]}x{ta[1]} | "
+              f"{ulab[j]} ({ucnt[j]}) Zelle {sb[0]}x{sb[1]} Inhalt {tb[0]}x{tb[1]}  Versatz x{dx} y{dy}  "
               f"Alpha-Abw {r['amad']:.2f}  Weichkante {r['soft'][0]:.0%}/{r['soft'][1]:.0%}  Schatten {r['shadow'][0]:.0f}/{r['shadow'][1]:.0f}px  Farbe {fts}  "
               f"Rand nach Fit {('Median %s Schweif %s' % r['rim'][:2]) if r['rim'] else '-'}  "
               f"Ueberstand {ex_n}px (max Alpha {ex_a})  => {verdict}")
-        D.append(f'<tr><td><a href="#g{i}">{label[i]}</a> ({len(groups[i])})</td><td>{sa[0]}×{sa[1]} → {ta[0]}×{ta[1]}</td>'
-                 f'<td><a href="#g{j}">{label[j]}</a> ({len(groups[j])})</td><td>{sb[0]}×{sb[1]} → {tb[0]}×{tb[1]}</td>'
+        D.append(f'<tr><td><a href="#g{ugrp[i]}">{ulab[i]}</a> ({ucnt[i]})</td><td>{sa[0]}×{sa[1]} → {ta[0]}×{ta[1]}</td>'
+                 f'<td><a href="#g{ugrp[j]}">{ulab[j]}</a> ({ucnt[j]})</td><td>{sb[0]}×{sb[1]} → {tb[0]}×{tb[1]}</td>'
                  f'<td>x{dx} y{dy}</td><td>{r["amad"]:.2f}</td><td>{r["soft"][0]:.0%} / {r["soft"][1]:.0%}; Schatten {r["shadow"][0]:.0f} / {r["shadow"][1]:.0f} px</td><td>{fts}</td>'
                  f'<td>{ex_n} px, max α {ex_a}</td><td class="{"ok" if good else "mut"}">{verdict}</td></tr>')
         if n <= 15:
@@ -607,8 +646,8 @@ def build(run: Path, ranking: Path | None, ranker: Path | None, out: Path, top: 
             Image.fromarray(np.hstack([ca, gap, cb, gap, diff])).save(out / "img" / f"n{n:03d}.png")
     print(f"  davon gleicher Rahmen unter den ersten {len(shown)}: {cand}")
     famhtml = "<h3>Familien (gleicher sichtbarer Inhalt)</h3><ul>" + "".join(
-        f'<li><b>{sum(len(groups[k]) for k in v)} Zellen</b>: ' + ", ".join(
-            f'<span style="display:inline-block;width:12px;height:12px;background:{colour.get(k, "#777")};border:1px solid #888;vertical-align:middle"></span> <a href="#g{k}">{label[k]}</a> ({len(groups[k])}; Schatten {shadow.get(k, 0):.0f} px; Zelle {csz[k][0]}×{csz[k][1]}' + (f' → Inhalt {tsz[k][0]}×{tsz[k][1]}' if k in tsz else "") + ')'
+        f'<li><b>{sum(ucnt[k] for k in v)} Zellen</b>: ' + ", ".join(
+            f'<span style="display:inline-block;width:12px;height:12px;background:{colour.get(k, "#777")};border:1px solid #888;vertical-align:middle"></span> <a href="#g{ugrp[k]}">{ulab[k]}</a> ({ucnt[k]}; Schatten {shadow.get(k, 0):.0f} px; Zelle {csz[k][0]}×{csz[k][1]}' + (f' → Inhalt {tsz[k][0]}×{tsz[k][1]}' if k in tsz else "") + ')'
             for k in v) + "</li>" for v in multi) + "</ul>"
     Dhtml = (famhtml + '<h3>Paare</h3><table class="nb"><tr><th>A</th><th>Zelle → Inhalt</th><th>B</th><th>Zelle → Inhalt</th><th>Versatz</th>'
              '<th>Alpha-Abw.</th><th>Weichkante; Schatten A / B</th><th>Farbe roh → nach Fit</th><th>Überstand</th><th>Bewertung</th></tr>'
