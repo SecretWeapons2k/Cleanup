@@ -20,7 +20,8 @@ import shutil
 from pathlib import Path
 
 
-def assign(families_json: Path, bank: Path, dry_run: bool = False, units_json: Path | None = None) -> dict:
+def assign(families_json: Path, bank: Path, dry_run: bool = False, units_json: Path | None = None,
+           ranker_json: Path | None = None) -> dict:
     fams = json.loads(families_json.read_text(encoding="utf-8"))["families"]
     fm = bank / "frame_donor_members.json"
     if not fm.is_file():
@@ -64,6 +65,23 @@ def assign(families_json: Path, bank: Path, dry_run: bool = False, units_json: P
             fam = f"Familie {u['family']}" if u["family"] >= 0 else "ohne Familie"
             print(f"   {u['label']:8s} {n:3d} Zellen  {u['cell_size'][0]}x{u['cell_size'][1]}  {u['colour']} s{u['shadow']:.0f}  {fam:14s} {kind}")
         rep["uncovered_cells"] = n_unc
+    if ranker_json is not None:
+        groups = json.loads(ranker_json.read_text(encoding="utf-8"))["groups"]
+        need, covered_fam, prefilled = [], 0, 0
+        for e in groups:
+            cells = set(e["members"])
+            frac = len(cells & after) / max(len(cells), 1)
+            if e.get("prefill"):
+                prefilled += 1
+            elif frac >= 0.9:
+                covered_fam += 1
+            else:
+                need.append((len(cells), e["id"], e["size"], frac, e.get("pool_total", 0)))
+        print(f"\nRANKER ({len(groups)} Gruppen): {prefilled} vorgewaehlt (alte Auswahl), {covered_fam} ohne Auswahl, aber ueber ihre Familie "
+              f"schon versorgt, {len(need)} muessen noch entschieden werden:")
+        for n, gid, size, frac, pool in sorted(need, reverse=True)[:40]:
+            print(f"   Gruppe {gid}: {n:3d} Zellen  {size[0]}x{size[1]}  davon schon versorgt {frac:.0%}  ({pool} Kandidaten)")
+        rep["ranker_need_decision"] = [g[1] for g in need]
     if dry_run:
         print("Pruefung ohne Schreiben (--dry-run)")
         return rep
@@ -84,8 +102,11 @@ def main(argv=None) -> int:
     p.add_argument("--bank", type=Path, required=True)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--units", type=Path, default=None, help="units.json von group_sheet: meldet die Einheiten, die ohne Donor bleiben")
+    p.add_argument("--ranker", type=Path, default=None,
+                   help="donor_groups.json des Rankers: meldet die Gruppen, die noch eine Auswahl brauchen (nicht vorgewaehlt, nicht ueber die Familie versorgt)")
     a = p.parse_args(argv)
-    assign(a.families.expanduser(), a.bank.expanduser(), a.dry_run, a.units.expanduser() if a.units else None)
+    assign(a.families.expanduser(), a.bank.expanduser(), a.dry_run, a.units.expanduser() if a.units else None,
+           a.ranker.expanduser() if a.ranker else None)
     return 0
 
 

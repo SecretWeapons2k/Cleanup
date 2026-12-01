@@ -331,6 +331,9 @@ def process_image(
                     _log_sibling_miss(out_dir, name, k, res.reason, res.meta, method)
                     continue
                 f_rgb[region_m] = res.rgb[region_m]
+                f_alpha[region_m] = res.alpha[region_m]      # label above the donor: alpha cleared by frame_donor_fill
+                _clr = globals().setdefault('_DBG_CLR', {}).setdefault((name, method), np.zeros(mask.shape, bool))
+                _clr |= region_m & (res.alpha == 0) & (original_alpha > 0)
                 stamped |= region_m
                 sibling_meta[(method, k)] = res.meta
             masks[method] = stamped                          # only regions that really got a donor keep a tile
@@ -370,6 +373,10 @@ def process_image(
             integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
         f_rgb, f_alpha, _ = remove_small_alpha_islands(f_rgb, f_alpha, original_alpha, protected=protected)
         enforce_protection(f_rgb, f_alpha, original_rgb, original_alpha, protected)
+        _c = globals().get('_DBG_CLR', {}).pop((name, method), None)
+        if _c is not None and _c.any():
+            print(f"[ALPHA] {name} cleared_by_donor={int(_c.sum())} still_visible_after={int((f_alpha[_c] > 15).sum())} "
+                  f"alpha_mean_after={float(f_alpha[_c].mean()):.1f}")
         results[method] = (f_rgb, f_alpha)
 
     reg_dir = out_dir / "debug_candidates" / "regions"

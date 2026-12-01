@@ -77,7 +77,7 @@ def _rgba(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return a[..., :3], a[..., 3]
 
 
-def load_members(run: Path, ranking_csv: Path | None) -> list[Member]:
+def load_members(run: Path, ranking_csv: Path | None, unranked_usable: bool = False) -> list[Member]:
     picks: dict[tuple[str, int], str] = {}
     usable_by: dict[tuple[str, int], list[str]] = {}
     bad_by: dict[tuple[str, int], set[str]] = {}
@@ -103,6 +103,8 @@ def load_members(run: Path, ranking_csv: Path | None) -> list[Member]:
             chosen = chosen if chosen in cands else None
             # all results the person did not mark as bad; the chosen one always counts
             use = [m for m in usable_by.get(key, []) if m in cands and m not in bad_by.get(key, set())]
+            if unranked_usable and key not in usable_by:       # cell never rated: every result counts, the person decides by eye
+                use = list(cands)
             if chosen and chosen not in use:
                 use.append(chosen)
             if chosen:
@@ -447,9 +449,9 @@ cur=firstOpen();render();
 
 
 def build_ranker(run: Path, ranking_csv: Path, out: Path | None = None, max_candidates: int = MAX_CANDIDATES,
-                 prefill_csv: Path | None = None) -> Path:
+                 prefill_csv: Path | None = None, unranked_usable: bool = False) -> Path:
     import hashlib
-    members = load_members(run, ranking_csv)
+    members = load_members(run, ranking_csv, unranked_usable)
     groups = build_groups(members)
     old_picks: set[tuple[str, int, str]] = set()          # earlier votes (image, region, method) to carry over
     if prefill_csv is not None:
@@ -704,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--gate-level", type=float, default=None,
                    help="max visible colour difference (0-255) along the outline to still count as the same frame "
                         f"(default {S.GATE_LEVEL}); a higher value merges faint brightness variants")
+    b.add_argument("--unranked-usable", action="store_true",
+                   help="cells without a row in the ranking CSV: every result counts as usable (otherwise their group is skipped)")
     c = sub.add_parser("calibrate", help="noise level of the result comparison for certainly-equal frames")
     c.add_argument("--run", type=Path, required=True)
     c.add_argument("--ranking", type=Path, default=None)
@@ -749,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"GATE_LEVEL ueberschrieben: {S.GATE_LEVEL}")
     if args.cmd == "build":
         build_ranker(args.run.expanduser(), args.ranking.expanduser(), args.out, args.max_candidates,
-                     args.prefill.expanduser() if args.prefill else None)
+                     args.prefill.expanduser() if args.prefill else None, args.unranked_usable)
     elif args.cmd == "calibrate":
         calibrate(args.run.expanduser(), args.ranking.expanduser() if args.ranking else None)
     elif args.cmd == "near":

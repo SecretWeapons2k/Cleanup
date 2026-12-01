@@ -468,6 +468,130 @@ def sibling_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray, zo
 
 # ----------------------------------------------------------------------------- frame donor (method FRAME_DONOR)
 
+MAX_DONOR_GUESS_TILE_FRAC = 0.06   # frame donor: pixels inside the donor but unknown may be estimated up to this share of the tile
+CLEAR_ALPHA_ABOVE_DONOR = True     # frame donor: region pixels above the (label-free) donor get alpha 0
+ALIGN_TOL_H_PX = 12          # vertical tolerance is larger: the approved frame (cleaned) may lack a label above it (e.g. 77 vs 88 rows)
+ALIGN_TOL_PX = 3             # an approved donor may differ from the target tile by this many px in width/height (ragged edge, crop)
+ALIGN_EXTRA_FRAC = 0.12      # visible pixels of either side outside the overlap (the crop difference itself) may be this share of the tile
+
+
+def _offsets(t: int, d: int) -> range:
+    """Shifts s (tile coordinate = donor coordinate + s) with the smaller of the two lying completely inside the larger."""
+    return range(0, t - d + 1) if d <= t else range(t - d, 1)
+
+
+def _pick_assigned(assigned: "BankMatch | None", rgb: np.ndarray, alpha: np.ndarray, zone: np.ndarray, t: Rect,
+                   stats: dict | None = None):
+    """Best approved frame for tile ``t`` among ``assigned`` and its alternatives: exact size first (as before), otherwise a
+    donor up to ALIGN_TOL_PX larger or smaller, shifted so that the silhouettes agree. The same tests as before apply on
+    the overlap (alpha shape close, colours agree outside the text zones). Returns (BankMatch, (dx, dy)) or None.
+    ``stats`` (optional) receives the reasons when nothing qualifies (see sibling_misses.csv)."""
+    if assigned is None:
+        if stats is not None:
+            stats["sibling_count"] = 0
+        return None
+    cands = [assigned] + list(getattr(assigned, "alternatives", None) or [])
+    ta, tr = _crop(alpha, t), _crop(rgb, t)
+    th, tw = ta.shape
+    vis_t = ta > TILE_ALPHA_LEVEL
+    n_vis = max(int(vis_t.sum()), 1)
+    zd = None
+    best = None
+    n_size = n_alpha = n_colour = 0
+    extra_min = None
+    dbg_best = None
+    min_cmp = None
+    best_med = None
+    sizes: list[str] = []
+    for a in cands:
+        if a is None or a.alpha is None:
+            continue
+        dh, dw = a.alpha.shape
+        sizes.append(f"{dw}x{dh}")
+        if abs(dh - th) > ALIGN_TOL_H_PX or abs(dw - tw) > ALIGN_TOL_PX:
+            continue
+        n_size += 1
+        if zd is None:
+            zd = cv2.dilate(_crop(zone, t).astype(np.uint8), np.ones((2 * BANK_ZONE_DILATE_PX + 1,) * 2, np.uint8)) > 0
+        vis_d = a.alpha > TILE_ALPHA_LEVEL
+        ok_alpha = ok_colour = False
+        for oy in _offsets(th, dh):
+            for ox in _offsets(tw, dw):
+                x0, x1, y0, y1 = max(0, ox), min(tw, dw + ox), max(0, oy), min(th, dh + oy)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                T = (slice(y0, y1), slice(x0, x1))
+                D = (slice(y0 - oy, y1 - oy), slice(x0 - ox, x1 - ox))
+                _ae, _at = a.alpha[D], ta[T]
+                _ins = ((_ae > TILE_ALPHA_LEVEL) | (_at > TILE_ALPHA_LEVEL)) & ~zd[T]
+                _n = max(int(_ins.sum()), 1)
+                _mm = ((_ae >= 128) != (_at >= 128)) & ~zd[T]
+                _core = float(_mm.sum()) / _n
+                _mean = float(np.abs(_ae.astype(np.int16) - _at.astype(np.int16))[_ins].mean()) if _ins.any() else 0.0
+                if dbg_best is None or _core < dbg_best[0]:
+                    _rows = np.where(_mm.any(axis=1))[0]
+                    dbg_best = (_core, _mean, ox, oy, int(_mm.sum()), (int(_rows.min()) + y0, int(_rows.max()) + y0) if len(_rows) else (-1, -1), (_ae.copy(), _at.copy(), _mm.copy()))
+                if not _alpha_close(a.alpha[D], ta[T], skip=zd[T]):
+                    continue
+                out_t = vis_t.copy()
+                out_t[T] = False
+                extra = max(int((out_t & ~zd).sum()), int(vis_d.sum() - vis_d[D].sum()))   # tile pixels outside the donor count unless they are text
+                extra_min = extra if extra_min is None else min(extra_min, extra)
+                if extra > ALIGN_EXTRA_FRAC * n_vis:
+                    continue
+                ok_alpha = True
+                both = (a.alpha[D] > TILE_ALPHA_LEVEL) | (ta[T] > TILE_ALPHA_LEVEL)
+                amad = float(np.abs(a.alpha[D].astype(np.int16) - ta[T].astype(np.int16))[both].mean()) if both.any() else 0.0
+                cmp_px = ~zd[T] & a.known[D] & vis_t[T]
+                n_cmp = int(cmp_px.sum())
+                min_cmp = n_cmp if min_cmp is None else min(min_cmp, n_cmp)
+                if n_cmp < MIN_GATE_PIXELS:
+                    continue
+                diff = np.abs(a.rgb[D][cmp_px].astype(np.int16) - tr[T][cmp_px].astype(np.int16)).max(axis=1)
+                med = float(np.median(diff))
+                best_med = med if best_med is None else min(best_med, med)
+                if med > ASSIGNED_RIM_MEDIAN_MAX:                       # the donor's colours do not agree with the cell
+                    continue
+                ok_colour = True
+                key = (0 if (dh, dw) == (th, tw) else 1, round(amad, 1), med)     # exact size first, then best silhouette, then colour
+                if best is None or key < best[0]:
+                    m = BankMatch(a.entry_id, a.rgb, a.known, a.shared, float((diff <= GATE_LEVEL).mean()), n_cmp, True, a.alpha)
+                    best = (key, m, (ox, oy))
+        if not ok_alpha:
+            n_alpha += 1
+        elif not ok_colour:
+            n_colour += 1
+    if best is None and stats is not None:
+        stats.update({"sibling_count": len(cands), "sibling_same_size_tiles": n_size, "sibling_alpha_rejected": n_alpha,
+                      "sibling_colour_rejected": n_colour, "sibling_entry_id": f"tile {tw}x{th}; donors {','.join(sizes[:8])}"})
+        stats["sibling_skipped_px"] = -1 if extra_min is None else extra_min   # DEBUG: kleinstes extra
+        if dbg_best is not None:
+            stats["sibling_parts"] = "ox=%d oy=%d core=%.4f mean=%.2f mismatch_px=%d tile_rows=%d-%d" % (dbg_best[2], dbg_best[3], dbg_best[0], dbg_best[1], dbg_best[4], dbg_best[5][0], dbg_best[5][1])
+            _seen = globals().setdefault("_DBG_SEEN", set())
+            _k = (tw, th, round(dbg_best[0], 4))
+            if _k not in _seen and len(_seen) < 8:
+                _seen.add(_k)
+                _ae2, _at2, _mm2 = dbg_best[6]
+                _d = np.abs(_ae2.astype(np.int16) - _at2.astype(np.int16))
+                _red = cv2.cvtColor(_at2, cv2.COLOR_GRAY2BGR)
+                _red[_mm2] = (0, 0, 255)
+                _pan = [cv2.cvtColor(_ae2, cv2.COLOR_GRAY2BGR), cv2.cvtColor(_at2, cv2.COLOR_GRAY2BGR),
+                        cv2.cvtColor(np.clip(_d * 4, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), _red]
+                _sep = np.full((_ae2.shape[0], 4, 3), 90, np.uint8)
+                _img = np.hstack([x for q in _pan for x in (q, _sep)][:-1])
+                _img = cv2.resize(_img, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
+                import pathlib as _pl
+                _dir = _pl.Path.home() / "cleanup_compare" / "alpha_dbg"
+                _dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(_dir / f"tile{tw}x{th}_donor{dw}x{dh}_core{dbg_best[0]:.4f}.png"), _img)
+        stats["sibling_biggest_tile_px"] = int(ALIGN_EXTRA_FRAC * n_vis)       # DEBUG: Limit
+        if min_cmp is not None:
+            stats["sibling_gate_pixels_min"] = min_cmp
+        if best_med is not None:
+            stats["sibling_voted_frac"] = round(best_med, 2)
+    return None if best is None else (best[1], best[2])
+
+
 def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray, zone_mask: np.ndarray | None,
                      tiles: list[Rect] | None, bank: "SiblingBank", source_image: str = "",
                      region: int = 0, assigned: "BankMatch | None" = None) -> SiblingResult | SiblingMiss:
@@ -499,38 +623,124 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     if not parts or off > MAX_OFF_TILE_FRAC:
         return SiblingMiss("no_tile", {"sibling_off_tile_frac": round(off, 4), "sibling_tiles_in_image": len(tiles)})
     out_rgb = rgb.copy()
+    out_alpha = alpha.copy()
+    guessed = 0
     stamped = np.zeros_like(region_mask)
     ids: list[str] = []
     agrees: list[float] = []
     skipped = 0
     first_miss: SiblingMiss | None = None
     used_assigned = False
+    shifted: list[str] = []
     for t, sub in parts:
         entry = None
-        if assigned is not None and assigned.alpha is not None and assigned.rgb.shape[:2] == (_size(t)[1], _size(t)[0]) \
-                and _alpha_close(assigned.alpha, _crop(alpha, t)):
-            zd = cv2.dilate(_crop(zone, t).astype(np.uint8), np.ones((2 * BANK_ZONE_DILATE_PX + 1,) * 2, np.uint8)) > 0
-            cmp_px = ~zd & assigned.known & (_crop(alpha, t) > TILE_ALPHA_LEVEL)
-            if int(cmp_px.sum()) >= MIN_GATE_PIXELS:
-                diff = np.abs(assigned.rgb[cmp_px].astype(np.int16) - _crop(rgb, t)[cmp_px].astype(np.int16)).max(axis=1)
-                if float(np.median(diff)) <= ASSIGNED_RIM_MEDIAN_MAX:         # the group's donor, colours agree
-                    entry = BankMatch(assigned.entry_id, assigned.rgb, assigned.known, assigned.shared,
-                                      float((diff <= GATE_LEVEL).mean()), int(cmp_px.sum()), True, assigned.alpha)
-                    used_assigned = True
+        shift = (0, 0)
+        diag: dict = {}
+        picked = _pick_assigned(assigned, rgb, alpha, zone, t, diag)     # the cell's group/family donors, aligned if needed
+        if picked is not None:
+            entry, shift = picked
+            used_assigned = True
         if entry is None:
             entry = bank.match(rgb, alpha, t, _crop(zone, t), approved_only=True)
+            shift = (0, 0)
         if entry is None:
             if first_miss is None:
-                first_miss = SiblingMiss("no_frame_donor", {"sibling_tile": f"{t[0]},{t[1]}"})
+                first_miss = SiblingMiss("no_frame_donor", {"sibling_tile": f"{t[0]},{t[1]}", **diag,
+                                                            "sibling_tiles_in_image": len(tiles), "sibling_region_px": int(sub.sum())})
             skipped += int(sub.sum())
             continue
         ys, xs = np.nonzero(sub)
         ty, tx = ys - t[1], xs - t[0]
-        known = entry.known[ty, tx]
-        if not known.all():                                    # the donor does not cover the whole part: do not guess
+        dh, dw = entry.known.shape
+        dy, dx = ty - shift[1], tx - shift[0]                       # donor coordinates of the part's pixels
+        inside = (dy >= 0) & (dy < dh) & (dx >= 0) & (dx < dw)
+        known = np.zeros(len(ty), dtype=bool)
+        known[inside] = entry.known[dy[inside], dx[inside]]
+        th_, tw_ = t[3] - t[1] + 1, t[2] - t[0] + 1
+        above = ~inside & (dy < 0)
+        unk = inside & ~known
+        if (~inside & ~above).any():                           # outside the donor on a side or below: do not guess
             return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
-                                                    "sibling_hole_frac": round(float(1.0 - known.mean()), 4)})
-        out_rgb[ys, xs] = entry.rgb[ty, tx]
+                                                    "sibling_hole_frac": round(float(1.0 - known.mean()), 4),
+                                                    "sibling_skipped_px": f"side_out={int((~inside & ~above).sum())}"})
+        n_guess = int(unk.sum())
+        if n_guess > MAX_DONOR_GUESS_TILE_FRAC * th_ * tw_:
+            return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
+                                                    "sibling_hole_frac": round(float(1.0 - known.mean()), 4),
+                                                    "sibling_skipped_px": f"unknown_in={n_guess} limit={int(MAX_DONOR_GUESS_TILE_FRAC * th_ * tw_)}"})
+        vals = np.zeros((len(ty), 3), np.uint8)
+        vals[known] = entry.rgb[dy[known], dx[known]]
+        if n_guess:                                            # estimate the unknown rim from known donor pixels around it
+            yy, xx = np.mgrid[0:th_, 0:tw_]
+            ddy, ddx = yy - shift[1], xx - shift[0]
+            ins = (ddy >= 0) & (ddy < dh) & (ddx >= 0) & (ddx < dw)
+            base = np.zeros((th_, tw_, 3), np.uint8)
+            src = np.zeros((th_, tw_), bool)
+            src[ins] = entry.known[ddy[ins], ddx[ins]]
+            base[ins] = entry.rgb[ddy[ins], ddx[ins]]
+            holes_t = np.zeros((th_, tw_), bool)
+            holes_t[ty[unk], tx[unk]] = True
+            dist_hole = cv2.distanceTransform((~holes_t).astype(np.uint8), cv2.DIST_L2, 3)
+            guarded = src & (dist_hole > HOLE_GUARD_PX)
+            use_src = guarded if guarded.sum() >= 50 else src
+            fill = np.zeros((th_, tw_, 3), np.float32)
+            todo = holes_t.copy()
+            for sigma in HOLE_SIGMAS:
+                est, den = _smooth_estimate(base, use_src, sigma)
+                okm = todo & (den >= HOLE_MIN_SUPPORT)
+                fill[okm] = est[okm]
+                todo &= ~okm
+            if todo.any():                                     # weak support (tile corner / label edge): widest scale, any weight
+                est, den = _smooth_estimate(base, use_src, HOLE_SIGMAS[-1])
+                last = todo & (den > 0.02)
+                fill[last] = est[last]
+                todo &= ~last
+            if todo.any():
+                _k = (tw_, th_, int(todo.sum()) // 50)
+                _sd = globals().setdefault("_SUP_SEEN", set())
+                if _k not in _sd and len(_sd) < 6:
+                    _sd.add(_k)
+                    import pathlib as _pl
+                    _v = np.zeros((th_, tw_, 3), np.uint8)
+                    _v[src] = (110, 110, 110)
+                    _v[guarded] = (200, 200, 200)
+                    _v[holes_t] = (0, 255, 255)
+                    _v[todo] = (0, 0, 255)
+                    _v = cv2.resize(_v, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
+                    _dd = _pl.Path.home() / "cleanup_compare" / "support_dbg"
+                    _dd.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(_dd / f"tile{tw_}x{th_}_holes{int(holes_t.sum())}_unsup{int(todo.sum())}_src{int(src.sum())}_guarded{int(guarded.sum())}.png"), _v)
+            if todo.any():                                     # no support nearby: do not invent
+                return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
+                                                        "sibling_hole_frac": round(float(1.0 - known.mean()), 4),
+                                                        "sibling_skipped_px": f"unknown_in={n_guess} unsupported={int(todo.sum())}"})
+            vals[unk] = np.clip(np.rint(fill[ty[unk], tx[unk]]), 0, 255).astype(np.uint8)
+            guessed += n_guess
+        if shift != (0, 0) or (dh, dw) != (th_, tw_):
+            shifted.append(f"{shift[0]},{shift[1]}")
+        out_rgb[ys[inside], xs[inside]] = vals[inside]
+        if CLEAR_ALPHA_ABOVE_DONOR and above.any():
+            out_alpha[ys[above], xs[above]] = 0
+        _top = np.zeros((th_, tw_), bool)
+        _top[:max(shift[1], 0), :] = True
+        _vis_top = (_crop(alpha, t) > TILE_ALPHA_LEVEL) & _top
+        _in_mask_top = _crop(region_mask, t) & _top
+        print(f"[ABOVE] region={region} tile={tw_}x{th_} shift={shift} above_in_mask={int(above.sum())} "
+              f"top_rows_visible={int(_vis_top.sum())} top_rows_in_mask={int(_in_mask_top.sum())} "
+              f"visible_not_in_mask={int((_vis_top & ~_in_mask_top).sum())}")
+        if above.any():                                        # label above the donor: paint with the surrounding background
+            bg_known = (alpha > TILE_ALPHA_LEVEL) == False                     # outside the frame silhouette
+            bg_known &= ~region_mask & ~zone
+            if bg_known.sum() >= 50:
+                est_bg, den_bg = _smooth_estimate(rgb, bg_known, 6.0)
+                ay, ax = ys[above], xs[above]
+                okb = den_bg[ay, ax] > 0.02
+                out_rgb[ay[okb], ax[okb]] = np.clip(np.rint(est_bg[ay[okb], ax[okb]]), 0, 255).astype(np.uint8)
+                _f = out_rgb[ay[okb], ax[okb]].astype(int)
+                print(f"[FILL] region={region} above={len(ay)} filled={int(okb.sum())} bg_support_px={int(bg_known.sum())} "
+                      f"fill_mean={_f.mean(axis=0).round(0).tolist() if len(_f) else None} "
+                      f"orig_mean={rgb[ay, ax].astype(int).mean(axis=0).round(0).tolist()} "
+                      f"den_min={float(den_bg[ay, ax].min()):.3f}")
         stamped |= sub
         ids.append(entry.entry_id)
         agrees.append(entry.agree)
@@ -540,8 +750,11 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         return first_miss or SiblingMiss("no_frame_donor")
     meta = {"sibling_entry_id": "+".join(dict.fromkeys(ids)), "sibling_parts": len(parts), "sibling_skipped_px": skipped,
             "sibling_donor_agree": round(float(min(agrees)), 4), "sibling_bank_frac": round(float(stamped.sum()) / total, 4),
-            "sibling_hole_frac": 0.0, "sibling_donor_assigned": int(used_assigned)}
-    return SiblingResult(out_rgb, alpha.copy(), stamped, np.zeros_like(region_mask), meta)
+            "sibling_hole_frac": 0.0, "sibling_donor_assigned": int(used_assigned),
+            "sibling_donor_shift": ";".join(shifted)}
+    meta["sibling_guessed_px"] = guessed
+    meta["sibling_hole_frac"] = round(guessed / max(total, 1), 4)
+    return SiblingResult(out_rgb, out_alpha, stamped, np.zeros_like(region_mask), meta)
 
 
 # ----------------------------------------------------------------------------- bank across images
@@ -556,16 +769,21 @@ class BankMatch:
     gate_pixels: int = 0
     approved: bool = False
     alpha: np.ndarray | None = None   # h, w uint8: alpha of the remembered frame (set for approved frames)
+    alternatives: list | None = None  # further approved frames given to the cell (its group and family); frame_donor_fill picks per tile
 
 
-def _alpha_close(a_entry: np.ndarray, a_tile: np.ndarray) -> bool:
+def _alpha_close(a_entry: np.ndarray, a_tile: np.ndarray, skip: np.ndarray | None = None) -> bool:
     """Same hard shape and about the same soft edge. Looser than the colour gate's alpha test on purpose: a donor
     that a person's group assigned to a cell only stamps RGB, the cell keeps its own alpha."""
     if a_entry.shape != a_tile.shape:
         return False
     ins = (a_entry > TILE_ALPHA_LEVEL) | (a_tile > TILE_ALPHA_LEVEL)
+    diff_core = (a_entry >= 128) != (a_tile >= 128)
+    if skip is not None:                       # text zone: the cell's alpha still carries text residue there, the donor is clean
+        ins = ins & ~skip
+        diff_core = diff_core & ~skip
     n = max(int(ins.sum()), 1)
-    core = float(((a_entry >= 128) != (a_tile >= 128)).sum()) / n
+    core = float(diff_core.sum()) / n
     mean = float(np.abs(a_entry.astype(np.int16) - a_tile.astype(np.int16))[ins].mean()) if ins.any() else 0.0
     return core <= ASSIGNED_ALPHA_CORE_MAX and mean <= ASSIGNED_ALPHA_MEAN_MAX
 
@@ -772,23 +990,41 @@ class SiblingBank:
         return best
 
     def assigned_entry(self, source_image: str, region: int) -> BankMatch | None:
-        """The approved frame that the donor ranker's group gave to this cell (frame_donor_members.json, written by
-        ``frame_donors approve`` next to bank.json), or None. Nothing is read when the file is missing."""
+        """The approved frames that the donor ranker's group (and, with frame_families.py, the cell's family) gave to this
+        cell (frame_donor_members.json, written by ``frame_donors approve`` next to bank.json), or None. The first one is
+        returned, the others in ``.alternatives``; frame_donor_fill picks the best per tile. Nothing is read when the file
+        is missing."""
         if not hasattr(self, "_member_label"):
-            self._member_label: dict[str, str] = {}
+            self._member_label: dict[str, list[str]] = {}
             f = self.path / "frame_donor_members.json"
             if f.is_file():
                 for label, info in json.loads(f.read_text(encoding="utf-8")).items():
                     for cell in info.get("members", []):
-                        self._member_label.setdefault(cell, label)
-        label = self._member_label.get(f"{source_image}#r{int(region)}")
-        if not label:
+                        lst = self._member_label.setdefault(cell, [])
+                        if label not in lst:
+                            lst.append(label)
+        labels = self._member_label.get(f"{source_image}#r{int(region)}")
+        if not labels:
             return None
-        for eid, meta in self._entries.items():
-            if meta.get("approved") and (label in meta.get("labels", []) or label in meta.get("sources", [])):
-                patch, known, shared = self._load(eid)
-                return BankMatch(eid, patch[..., :3], known, shared, 1.0, int(known.sum()), True, patch[..., 3])
-        return None
+        if not hasattr(self, "_assigned_cache"):
+            self._assigned_cache: dict[str, BankMatch] = {}
+        found: list[BankMatch] = []
+        seen: set[str] = set()
+        for label in labels:
+            for eid, meta in self._entries.items():
+                if eid in seen or not meta.get("approved"):
+                    continue
+                if label in meta.get("labels", []) or label in meta.get("sources", []):
+                    if eid not in self._assigned_cache:
+                        patch, known, shared = self._load(eid)
+                        self._assigned_cache[eid] = BankMatch(eid, patch[..., :3], known, shared, 1.0, int(known.sum()), True, patch[..., 3])
+                    found.append(self._assigned_cache[eid])
+                    seen.add(eid)
+                    break
+        if not found:
+            return None
+        f0 = found[0]
+        return BankMatch(f0.entry_id, f0.rgb, f0.known, f0.shared, f0.agree, f0.gate_pixels, True, f0.alpha, found[1:] or None)
 
     def record_outcome(self, entry_id: str, usable: bool) -> None:
         with self._lock:
