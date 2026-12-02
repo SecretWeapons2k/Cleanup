@@ -38,19 +38,25 @@ ZONE_CHANGE_LEVEL = 6                # a pixel that a candidate changed by more 
 ZONE_DILATE_PX = 3
 GLOW_PX = 10                         # extra margin around the text zone for the interior comparison (text glow)
 MIN_INTERIOR_PX = 200                # fewer interior pixels than this: interior unknown (rim decides)
+MIN_RIM_ONLY_PX = 400                # interior unverifiable: accept on the rim alone from here on (measured)
 INTERIOR_MEDIAN_MAX = 4.0            # median visible colour difference inside the frame, outside text + glow
-INTERIOR_P90_MAX = 16.0
+INTERIOR_P90_MAX = 120.0             # measured (asset-aligned consensus pairs): identical frames p99 65 / max 117.5,
+                                     # colour variants p50 89 / p90 123 -> the old 16.0 lay INSIDE the identical class
 ALPHA_CORE_MISMATCH_MAX = 0.02       # share of the frame whose hard shape (alpha >= 128) differs
 ALPHA_MEAN_DIFF_MAX = 3.0            # mean |alpha difference| over the frame (soft edges may be smoothed differently)
 RIM_MEDIAN_MAX = 3.0                 # median visible difference along the outline
 RIM_TAIL_LEVEL = 12.0                # a rim pixel differing by more than this counts as 'tail' (text glow reaching the rim)
 RIM_TAIL_FRAC_MAX = 0.25             # tail share allowed when judged on the whole rim
-RIM_CLEAN_TAIL_FRAC_MAX = 0.10       # tail share allowed on rim pixels away from text and glow
+RIM_CLEAN_TAIL_FRAC_MAX = 0.30       # tail share allowed on rim pixels away from text and glow
+                                     # measured: identical frames max 0.20, colour variants start at 0.80
 MIN_RIM_CLEAN_PX = 400
 FILL_BY_RESULT_MEDIAN_MAX = 6.0      # fallback when no clean interior is left: compare the CLEANED results, blurred
 FILL_BY_RESULT_P90_MAX = 20.0
 FILL_BLUR_SIGMA = 6.0                # inpainting differs in detail from cell to cell; only the fill COLOUR must agree
 RIM_PX = 8                           # frame identity is judged on this band along the outline (text/glow never reaches it)
+RIM_P90_MAX = 60.0                   # measured: identical frames p99 34.8 (max 47.4), colour variants start at 93.0
+CANON_BODY_TOL_PX = 2                # cells are compared on the ASSET body, never on the window size: identical assets
+                                     # have bodies that agree to the pixel (windows differ only by shadow pixels)
 
 
 @dataclass
@@ -66,6 +72,7 @@ class Member:
     _feat: tuple | None = field(default=None, repr=False)
     _zbig: np.ndarray | None = field(default=None, repr=False)
     _cand: tuple | None = field(default=None, repr=False)
+    _canon: tuple | None = field(default=None, repr=False)
 
     @property
     def size(self) -> tuple[int, int]:
@@ -146,33 +153,62 @@ def _zone_big(m: Member) -> np.ndarray:
     return m._zbig
 
 
-def fill_by_result(a: Member, b: Member, fill: np.ndarray):
+def fill_by_result(a: Member, b: Member, fill: np.ndarray, fill_b: np.ndarray | None = None):
     """(median, p90) of the visible colour difference of the two CLEANED results, blurred, over the frame fill.
     None when it cannot be measured. Inpainting differs in detail, so only the colour of the fill is compared."""
     ca, cb = _cand_pixels(a), _cand_pixels(b)
-    if ca is None or cb is None or ca[0].shape != cb[0].shape or fill.sum() < MIN_INTERIOR_PX:
+    fb = fill if fill_b is None else fill_b
+    if ca is None or cb is None or ca[0].shape != fill.shape or cb[0].shape != fb.shape or fill.sum() < MIN_INTERIOR_PX:
         return None
     qa = ca[0].astype(np.float32) * ca[1][..., None] / 255.0
     qb = cb[0].astype(np.float32) * cb[1][..., None] / 255.0
     qa = cv2.GaussianBlur(qa, (0, 0), FILL_BLUR_SIGMA)
     qb = cv2.GaussianBlur(qb, (0, 0), FILL_BLUR_SIGMA)
-    dq = np.abs(qa[fill] - qb[fill]).max(axis=1)
+    dq = np.abs(qa[fill] - qb[fb]).max(axis=1)
     return round(float(np.median(dq)), 1), round(float(np.percentile(dq, 90)), 1)
 
 
+def _canon(m: Member):
+    """Cell cropped to its ASSET body: (rgb, alpha, text zone (glow dilated), body size, offset of the crop).
+    The window size is NOT part of a frame: cells of one asset differ by a few shadow/glow pixels at the window edge,
+    so every comparison is made on this crop, aligned by the top-left corner of the asset body."""
+    if m._canon is None:
+        rgb, alpha, _z = _features(m)
+        body = S._body_bbox(S._core_of(alpha))
+        if body is None:
+            m._canon = (None, None, None, None, None)
+        else:
+            x1, y1, x2, y2 = body
+            zb = _zone_big(m)
+            m._canon = (rgb[y1:y2 + 1, x1:x2 + 1], alpha[y1:y2 + 1, x1:x2 + 1], zb[y1:y2 + 1, x1:x2 + 1],
+                        (x2 - x1 + 1, y2 - y1 + 1), (x1, y1))
+    return m._canon
+
+
 def gate_metrics(a: Member, b: Member) -> dict:
-    """All numbers behind the same-frame decision (also used by the diagnose command)."""
+    """All numbers behind the same-frame decision (also used by the diagnose command).
+    Compared on the asset body (see _canon), never on the window size."""
     out = {"size_a": a.size, "size_b": b.size}
-    if a.size != b.size:
+    ca, cb = _canon(a), _canon(b)
+    if ca[0] is None or cb[0] is None:
         out["ok"] = False
-        out["why"] = "size differs"
+        out["why"] = "no asset body"
         return out
-    ra, aa, za = _features(a)
-    rb, ab, zb = _features(b)
-    inside = aa > S.TILE_ALPHA_LEVEL
-    use = inside & ~za & ~zb                                  # everything outside the changed text zones
+    ra, aa, za, ba, offa = ca
+    rb, ab, zb, bb, offb = cb
+    out["body_a"], out["body_b"] = ba, bb
+    if abs(ba[0] - bb[0]) > CANON_BODY_TOL_PX or abs(ba[1] - bb[1]) > CANON_BODY_TOL_PX:
+        out["ok"] = False
+        out["why"] = "asset body differs"
+        return out
+    h, w = min(ra.shape[0], rb.shape[0]), min(ra.shape[1], rb.shape[1])
+    out["body_w"], out["body_h"] = w, h
+    ra, aa, za = ra[:h, :w], aa[:h, :w], za[:h, :w]
+    rb, ab, zb = rb[:h, :w], ab[:h, :w], zb[:h, :w]
+    inside = (aa > S.TILE_ALPHA_LEVEL) & (ab > S.TILE_ALPHA_LEVEL)   # INTERSECTION: a label band one cell kept and
+    use = inside & ~za & ~zb                                  # the other removed is not a difference of the frame
     dist = cv2.distanceTransform(np.pad(inside, 1).astype(np.uint8), cv2.DIST_L2, 3)[1:-1, 1:-1]
-    clean = ~_zone_big(a) & ~_zone_big(b)                     # away from text AND its glow (glow also spills over the outline)
+    clean = ~za & ~zb                     # away from text AND its glow (glow also spills over the outline)
     rim = inside & ~za & ~zb & (dist <= RIM_PX)               # outline band outside the text zones
     out["zone_a"] = float(za.mean())
     out["zone_b"] = float(zb.mean())
@@ -191,7 +227,7 @@ def gate_metrics(a: Member, b: Member) -> dict:
     out["alpha_same"] = float(same_a[clean].mean()) if clean.sum() >= 1000 else float(same_a.mean())
     out["alpha_same_all"] = float(same_a.mean())              # whole tile, for comparison
     # decision: the HARD shape must agree, soft edge values (anti-aliasing) may differ a little between sheets
-    ins_any = inside | (ab > S.TILE_ALPHA_LEVEL)
+    ins_any = inside                                               # both silhouettes (already the intersection)
     n_ins = max(int(ins_any.sum()), 1)
     adiff = np.abs(aa.astype(np.int16) - ab.astype(np.int16))
     out["alpha_core_mismatch"] = round(float(((aa >= 128) != (ab >= 128)).sum()) / n_ins, 4)
@@ -210,6 +246,7 @@ def gate_metrics(a: Member, b: Member) -> dict:
     if rim.any():
         dr = np.abs(pa[rim] - pb[rim]).max(axis=1)
         out["rim_median"] = round(float(np.median(dr)), 1)
+        out["rim_p90"] = round(float(np.percentile(dr, 90)), 1)
         out["rim_tail_frac"] = round(float((dr > RIM_TAIL_LEVEL).mean()), 3)
         # glow tails sit near the text, a colour variant differs ALONG the whole outline:
         # so judge the tail on rim pixels away from text + glow when enough of them exist
@@ -221,7 +258,7 @@ def gate_metrics(a: Member, b: Member) -> dict:
             tail_ok = out["rim_clean_tail_frac"] <= RIM_CLEAN_TAIL_FRAC_MAX
         else:
             tail_ok = out["rim_tail_frac"] <= RIM_TAIL_FRAC_MAX
-        rim_ok = out["rim_median"] <= RIM_MEDIAN_MAX and tail_ok
+        rim_ok = out["rim_median"] <= RIM_MEDIAN_MAX and out["rim_p90"] <= RIM_P90_MAX and tail_ok
     else:
         rim_ok = False
     out["use_px"], out["agree"], out["diff_max"] = agree(use)   # info only: includes pixels the text glow reaches
@@ -237,13 +274,22 @@ def gate_metrics(a: Member, b: Member) -> dict:
     else:
         # no clean interior left (text covers it): compare the CLEANED results instead, text is gone there.
         # Without this the fill colour was never checked for such cells.
-        fr = fill_by_result(a, b, inside & (dist > RIM_PX))
+        fa = np.zeros((a.size[1], a.size[0]), bool)
+        fa[offa[1]:offa[1] + h, offa[0]:offa[0] + w] = inside & (dist > RIM_PX)
+        fb = np.zeros((b.size[1], b.size[0]), bool)
+        fb[offb[1]:offb[1] + h, offb[0]:offb[0] + w] = inside & (dist > RIM_PX)
+        fr = fill_by_result(a, b, fa, fb)
         if fr is not None:
             out["fill_by_result_median"], out["fill_by_result_p90"] = fr
             interior_ok = (fr[0] <= FILL_BY_RESULT_MEDIAN_MAX and fr[1] <= FILL_BY_RESULT_P90_MAX)
         else:
-            interior_ok = False                               # cannot verify the fill: do not merge
-            fill_unverifiable = True
+            # Nothing verifiable about the fill (text covers the interior in both cells and the cleaned results
+            # give too few pixels). The RIM decides then, which the measurement supports: identical frames have a
+            # rim-colour median of 0.0..1.0 and colour variants start at 61.0, and such pairs have 402..817 clean
+            # rim pixels here while colour variants leave 1149..2216.
+            out["rim_only"] = True
+            interior_ok = out["rim_px"] >= MIN_RIM_ONLY_PX and rim_ok
+            fill_unverifiable = not interior_ok
     out["ok"] = (alpha_ok and out["rim_px"] >= S.MIN_GATE_PIXELS
                  and rim_ok and interior_ok)
     out["why"] = "" if out["ok"] else ("alpha silhouette" if not alpha_ok else
@@ -268,9 +314,31 @@ def frame_member(cluster: list[Member]) -> Member:
     different places, so almost every pixel is clean in at least one cell). Pixels clean in no cell are 'unknown'
     (treated as text zone) and are filled from the cleaned results of the cells, only as a fallback guess."""
     mem = sorted(cluster, key=lambda m: (int(_features(m)[2].sum()), m.image, m.region))[:MAX_FRAME_MEMBERS]
-    rgbs = np.stack([_features(m)[0] for m in mem]).astype(np.float32)          # (n, H, W, 3)
-    alphas = np.stack([_features(m)[1] for m in mem]).astype(np.float32)        # (n, H, W)
-    clean = np.stack([~_zone_big(m) for m in mem])                              # (n, H, W)
+    # cells of one asset can have different window sizes, so the consensus is built on the ASSET body canvas
+    # (every canonical crop is placed at the top-left corner of its asset body, exactly like gate_metrics aligns)
+    H = max((_canon(m)[3][1] if _canon(m)[0] is not None else m.size[1]) for m in mem)
+    W = max((_canon(m)[3][0] if _canon(m)[0] is not None else m.size[0]) for m in mem)
+    rgbs = np.zeros((len(mem), H, W, 3), np.float32)
+    alphas = np.zeros((len(mem), H, W), np.float32)
+    clean = np.zeros((len(mem), H, W), bool)
+    cands = []
+    for i, m in enumerate(mem):
+        c = _canon(m)
+        rgb, alpha, zbig = c[:3] if c[0] is not None else _features(m)
+        h_, w_ = rgb.shape[:2]
+        rgbs[i, :h_, :w_] = rgb
+        alphas[i, :h_, :w_] = alpha
+        clean[i, :h_, :w_] = ~zbig
+        cp = _cand_pixels(m)
+        if cp is not None and c[0] is not None:
+            ox, oy = c[4]
+            cc = (cp[0][oy:oy + h_, ox:ox + w_], cp[1][oy:oy + h_, ox:ox + w_])
+        elif cp is not None:
+            cc = cp
+        else:
+            cc = None
+        if cc is not None and cc[0].shape[:2] == (h_, w_):
+            cands.append((cc[0].astype(np.float32), cc[1], h_, w_))
     known = clean.any(axis=0)
     masked = np.where(clean[..., None], rgbs, np.nan)
     with np.errstate(all="ignore"):
@@ -278,17 +346,23 @@ def frame_member(cluster: list[Member]) -> Member:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             med = np.nanmedian(masked, axis=0)                                  # (H, W, 3), NaN where unknown
-    cands = [_cand_pixels(m) for m in mem]
-    cands = [c for c in cands if c is not None and c[0].shape == med.shape]
     if cands:
-        guess = np.median(np.stack([c[0] for c in cands]).astype(np.float32), axis=0)
+        gc = np.full((len(cands), H, W, 3), np.nan, np.float32)
+        for k, (rgb, _a, h_, w_) in enumerate(cands):
+            gc[k, :h_, :w_] = rgb
+        with np.errstate(all="ignore"):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                guess = np.nanmedian(gc, axis=0)
+        guess = np.where(np.isfinite(guess), guess, np.median(rgbs, axis=0))
     else:
         guess = np.median(rgbs, axis=0)
     full = np.where(known[..., None], med, guess)
     alpha = np.median(alphas, axis=0).astype(np.uint8)
     rgb_u8 = np.clip(full, 0, 255).astype(np.uint8)
     first = mem[0]
-    fm = Member(first.image, first.region, first.window, "cell", first.orig, {"FRAME": first.orig})
+    fm = Member(first.image, first.region, (0, 0, W - 1, H - 1), "cell", first.orig, {"FRAME": first.orig})
     fm._feat = (rgb_u8, alpha, ~known)
     fm._zbig = ~known
     fm._cand = (rgb_u8, alpha)
@@ -302,7 +376,7 @@ def build_groups(members: list[Member]) -> list[list[Member]]:
     ms = [m for m in members if not (m.source and m.source != "cell")]
     by_size: dict[tuple[int, int], list[Member]] = {}
     for m in ms:
-        by_size.setdefault(m.size, []).append(m)
+        by_size.setdefault((), []).append(m)      # NOT by window size: identical assets differ only in shadow pixels
     groups: list[list[Member]] = []
     for bucket in by_size.values():
         bucket.sort(key=lambda m: (int(_features(m)[2].sum()), m.image, m.region))   # cleanest cell first

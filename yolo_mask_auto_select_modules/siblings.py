@@ -510,92 +510,277 @@ def sibling_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray, zo
 
 MAX_DONOR_GUESS_TILE_FRAC = 0.06   # frame donor: pixels inside the donor but unknown may be estimated up to this share of the tile
 CLEAR_ALPHA_ABOVE_DONOR = True     # frame donor: region pixels above the (label-free) donor get alpha 0
-ALIGN_TOL_H_PX = 12          # vertical tolerance is larger: the approved frame (cleaned) may lack a label above it (e.g. 77 vs 88 rows)
-ALIGN_TOL_PX = 3             # an approved donor may differ from the target tile by this many px in width/height (ragged edge, crop)
+OVERLAY_FULL_TILE = True           # frame donor: the donor's own alpha decides the silhouette of the stamped area instead of the cell's mask edge
+EDGE_CONTINUE = True               # frame donor: an unknown strip of the donor (its top edge was covered by the label) is filled by continuing the edge profile horizontally from the nearest known pixel of the same row, instead of blurring it
+EDGE_CONTINUE_PX = 32              # how far the profile reaches: measured distance to the nearest known pixel in the same donor row - per row 4..11 (the rows that really carry the frame edge) p50 11..18, p90 19..25, max 26..51; rows 0..2 need 33..79 and stay with the smoothing
+EDGE_CONTINUE_TIE_PX = 2           # a known pixel on the left may win over the right one only if it is this much closer
+KEEP_CELL_ALPHA_IN_BODY = True     # frame donor: inside the donor's own body box the cell's alpha wins over the donor's, because the donor has only glow there (measured: 262..324 px per cell of the frame outline become semi-transparent when the donor alpha is pasted, 0 px when the cell alpha is kept; the haze rows are 15..22 = the top edge and its corner arcs)
 ALIGN_EXTRA_FRAC = 0.12      # visible pixels of either side outside the overlap (the crop difference itself) may be this share of the tile
 
+# What decides is the ASSET (the frame), not the size of the crop: the same asset is cropped 264x82 or 270x88
+# (a few glow columns on the right) and its approved donors are 264x71 or 270x77 (no label above the frame).
+# Measured (~/cleanup_compare/AGENT_NOTES2.md, a2/t1_profile.py, a2/t1_solid.py, a2/t1_amad.py, a2/t1_cover.py):
+#   alpha levels of these frames are quantised: glow 51/102/153/204, solid body 253/254/255 -> CORE_ALPHA_LEVEL sits
+#   in the empty band between them (1..2 % of the pixels lie in 211..252);
+#   the frame body is the contiguous run of core rows/columns reaching BODY_FRAC of the densest row (for a 270x88
+#   cell: label rows 5..113 core px, frame rows 191..259 core px) -> body (6,15,253,79);
+#   body sizes of the same asset differ by at most 2 px (264x82/270x88 cells, 264x71/270x77 donors);
+#   with the bodies aligned, a true donor covers 0.9993..1.0000 of its core in the cell (wrong shapes <= 0.26);
+#   colour distance on the rim ring: 0.0 (right colour variant), 5.0 (near variant), >= 85 (other colour variant);
+#   region pixels left outside the donor rectangle: 0 px in 86 of 90 measured parts, 38..72 px (0.4..0.7 %) in 4.
+CORE_ALPHA_LEVEL = 230             # solid frame pixels only (glow band ends at 204, body starts at ~253)
+BODY_FRAC = 0.5                    # share of the densest core row/column that still counts as the frame body
+ASSIGNED_BODY_TOL_PX = 2           # measured spread of the frame body of one asset
+ASSIGNED_ALIGN_PX = 3              # search window around the body-bbox anchor (anchor is 0..2 px off the best shift)
+ASSIGNED_CORE_FIT_MIN = 0.95       # share of the donor core the cell core must cover (true donors >= 0.9993)
+ASSIGNED_RIM_PX = 4                # colour ring: core pixels this close to the frame silhouette
+ASSIGNED_SIDE_OUT_PX = 2            # region pixels beside the donor crop: a strip of at most this width may cross
+ASSIGNED_ALIGN_OV_SLACK = 0.02      # shifts that lose up to this share of the best body overlap stay in the race
+ASSIGNED_ALIGN_SAMPLE_PX = 3        # pixels this close to a cell silhouette edge take part in the alignment test
 
-def _offsets(t: int, d: int) -> range:
-    """Shifts s (tile coordinate = donor coordinate + s) with the smaller of the two lying completely inside the larger."""
-    return range(0, t - d + 1) if d <= t else range(t - d, 1)
+
+def _core_of(alpha: np.ndarray) -> np.ndarray:
+    """Solid frame pixels: no glow band, no antialiased edge."""
+    return np.asarray(alpha) > CORE_ALPHA_LEVEL
+
+
+def _body_bbox(core: np.ndarray, frac: float = BODY_FRAC) -> Rect:
+    """x0, y0, x1, y1 (inclusive) of the contiguous core rows/columns that form the frame body."""
+    rows, cols = core.sum(axis=1), core.sum(axis=0)
+    if not rows.any() or not cols.any():
+        return (0, 0, -1, -1)
+    r, c = int(np.argmax(rows)), int(np.argmax(cols))
+    lim_r, lim_c = frac * rows.max(), frac * cols.max()
+    y0 = y1 = r
+    x0 = x1 = c
+    while y0 > 0 and rows[y0 - 1] >= lim_r:
+        y0 -= 1
+    while y1 < len(rows) - 1 and rows[y1 + 1] >= lim_r:
+        y1 += 1
+    while x0 > 0 and cols[x0 - 1] >= lim_c:
+        x0 -= 1
+    while x1 < len(cols) - 1 and cols[x1 + 1] >= lim_c:
+        x1 += 1
+    return (x0, y0, x1, y1)
+
+
+def _body_only(core: np.ndarray, body: Rect) -> np.ndarray:
+    """The core inside the frame body: everything outside it (the label pill above the frame, corner glow) is zeroed."""
+    out = np.zeros_like(core)
+    if body[2] < body[0] or body[3] < body[1]:
+        return out
+    out[body[1]:body[3] + 1, body[0]:body[2] + 1] = core[body[1]:body[3] + 1, body[0]:body[2] + 1]
+    return out
+
+
+def _run_limit(mask: np.ndarray) -> int:
+    """Length of the longest run of True in a 1-D boolean mask."""
+    best = run = 0
+    for v in mask:
+        run = run + 1 if v else 0
+        best = max(best, run)
+    return best
+
+
+def _rim_ring(body_core: np.ndarray) -> np.ndarray:
+    """Body pixels within ASSIGNED_RIM_PX of the OUTER silhouette: the frame's own outline. Holes (text, inner shading)
+    are filled first so their edges are not part of the outline, and the distance transform runs on a canvas padded by
+    one empty row/column - a crop completely filled by the asset has no zero pixel to measure against, its edge is the
+    crop border."""
+    if not body_core.any():
+        return body_core
+    filled = body_core.astype(np.uint8)
+    contours, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(filled, contours, -1, 2, thickness=cv2.FILLED)
+    pad = np.zeros((filled.shape[0] + 2, filled.shape[1] + 2), np.uint8)
+    pad[1:-1, 1:-1] = filled
+    return body_core & (cv2.distanceTransform(pad, cv2.DIST_L2, 3)[1:-1, 1:-1] <= ASSIGNED_RIM_PX)
+
+
+class _TileAlign:
+    """Puts a donor's frame body onto a cell's frame body (tile coordinate = donor coordinate + shift).
+
+    Stage 1 narrows the shifts around the body-corner difference to those whose body overlap reaches
+    ASSIGNED_CORE_FIT_MIN and stays within ASSIGNED_ALIGN_OV_SLACK of the best one: measured on real cells, the true
+    alignment loses 0.04..0.27 % of the maximum body overlap, so a generous slack keeps it and the 1 px shifts that
+    merely gain a few overlap pixels are dropped as well.
+    Stage 2 picks the shift with the smallest ALPHA mismatch outside the text zones (a cell's own label is never in the
+    donor, so zone pixels must not count). Measured on the 270x88 / 264x82 cells and their 270x77 / 264x71 donors: the
+    winning shift has 0 alpha disagreements and a rim colour median of 0.0, every 1 px-off shift agrees on the body but
+    disagrees on 418..648 alpha pixels and lifts the rim median to 3.0..16.0. The comparison runs on a sample (pixels
+    within 3 px of a silhouette edge plus a coarse grid over the body) because the bank search scores many donors.
+    Both masks are the frame body only (`_body_only`), so a cell's label pixels take no part in the search."""
+
+    def __init__(self, alpha: np.ndarray, zd: np.ndarray, core: np.ndarray, body: Rect) -> None:
+        self.alpha, self.zd, self.core, self.body = alpha, zd, core, body
+        self.th, self.tw = alpha.shape
+        vis = (alpha > TILE_ALPHA_LEVEL).astype(np.uint8)
+        k = np.ones((2 * ASSIGNED_ALIGN_SAMPLE_PX + 1,) * 2, np.uint8)
+        band = (cv2.dilate(vis, k) > 0) & (cv2.dilate(1 - vis, k) > 0)
+        grid = np.zeros(alpha.shape, bool)
+        if body[2] > body[0] and body[3] > body[1]:
+            grid[body[1]:body[3] + 1:3, body[0]:body[2] + 1:3] = True
+        self.ry, self.rx = np.nonzero(band | (grid & (vis > 0)))
+        self.av = alpha[self.ry, self.rx].astype(np.int16)
+        self.nz = ~zd[self.ry, self.rx]
+
+    def align(self, dcore: np.ndarray, dbody: Rect, dalpha: np.ndarray,
+              rng: int = ASSIGNED_ALIGN_PX, fit_min: float = ASSIGNED_CORE_FIT_MIN,
+              slack: float = ASSIGNED_ALIGN_OV_SLACK) -> tuple[int, int, float]:
+        """Returns (shift_x, shift_y, fit) with fit = covered share of the donor body core; (0, 0, 0.0) if no shift reaches fit_min."""
+        dh, dw = dcore.shape
+        n_d = int(dcore.sum())
+        if n_d == 0:
+            return 0, 0, 0.0
+        cand: list[tuple[int, int, int]] = []
+        ov_max = 0
+        for sy in range(self.body[1] - dbody[1] - rng, self.body[1] - dbody[1] + rng + 1):
+            ty0, ty1 = max(0, sy), min(self.th, dh + sy)
+            if ty1 <= ty0:
+                continue
+            for sx in range(self.body[0] - dbody[0] - rng, self.body[0] - dbody[0] + rng + 1):
+                tx0, tx1 = max(0, sx), min(self.tw, dw + sx)
+                if tx1 <= tx0:
+                    continue
+                ov = int((self.core[ty0:ty1, tx0:tx1] & dcore[ty0 - sy:ty1 - sy, tx0 - sx:tx1 - sx]).sum())
+                if ov < fit_min * n_d:
+                    continue
+                cand.append((ov, sx, sy))
+                ov_max = max(ov_max, ov)
+        if not cand:
+            return 0, 0, 0.0
+        best: tuple[tuple[int, int, int], int, int, int] | None = None
+        for ov, sx, sy in cand:
+            if ov < ov_max * (1.0 - slack):
+                continue
+            dy, dx = self.ry - sy, self.rx - sx
+            ok = (dy >= 0) & (dy < dh) & (dx >= 0) & (dx < dw) & self.nz
+            mism = 0
+            if ok.any():
+                mism = int((np.abs(self.av[ok] - dalpha[dy[ok], dx[ok]].astype(np.int16)) > ALPHA_SAME_LEVEL).sum())
+            key = (mism, -ov, -(abs(sx) + abs(sy)))
+            if best is None or key < best[0]:
+                best = (key, sx, sy, ov)
+        _key, sx, sy, ov = best
+        return sx, sy, ov / n_d
+
+
+def _rej() -> dict:
+    return {"body": 0, "shape": 0, "alpha": 0, "px": 0, "colour": 0, "px_min": None, "med_min": None}
+
+
+def _score_donor(a: "BankMatch", tr: np.ndarray, al: "_TileAlign", tring: np.ndarray, geom, rej: dict):
+    """One approved frame against one tile: the donor is placed by its frame body (its crop size is irrelevant), then
+    the silhouette and the outline colours outside the text zones are checked. Returns ((key), BankMatch, (ox, oy))
+    or None; ``rej`` counts the reasons (they end up in sibling_misses.csv) and ``geom(eid)`` gives the donor's
+    (body core, outline ring, body bbox)."""
+    ta, zd, tbody = al.alpha, al.zd, al.body
+    th, tw = ta.shape
+    dh, dw = a.alpha.shape
+    dcore, _drum, dbody = geom(a.entry_id)
+    if abs((dbody[2] - dbody[0] + 1) - (tbody[2] - tbody[0] + 1)) > ASSIGNED_BODY_TOL_PX or \
+       abs((dbody[3] - dbody[1] + 1) - (tbody[3] - tbody[1] + 1)) > ASSIGNED_BODY_TOL_PX:
+        rej["body"] += 1                                     # the frame body is another asset's body
+        return None
+    ox, oy, fit = al.align(dcore, dbody, a.alpha)
+    x0, x1 = max(0, ox), min(tw, dw + ox)
+    y0, y1 = max(0, oy), min(th, dh + oy)
+    vis_t, vis_d = ta > TILE_ALPHA_LEVEL, a.alpha > TILE_ALPHA_LEVEL
+    if fit < ASSIGNED_CORE_FIT_MIN or x1 <= x0 or y1 <= y0:
+        rej["shape"] += 1                                    # the cell's silhouette does not cover the donor
+        return None
+    outside = vis_t.copy()
+    outside[y0:y1, x0:x1] = False
+    # donor pixels that really land inside the tile: donor row r lands on tile row r + oy, so only rows outside
+    # [-oy, th - oy) (and cols outside [-ox, tw - ox)) are lost - the donor's own height is not the limit here
+    keep = vis_d[max(0, -oy):min(dh, th - oy), max(0, -ox):min(dw, tw - ox)]
+    if max(int((outside & ~zd).sum()), int(vis_d.sum()) - int(keep.sum())) > ALIGN_EXTRA_FRAC * max(int(vis_t.sum()), 1):
+        rej["shape"] += 1                                    # the crop leaves too much of one side uncovered
+        return None
+    if (dh, dw) == (th, tw):                                 # same crop: the alpha test of before still applies
+        T = (slice(y0, y1), slice(x0, x1))
+        D = (slice(y0 - oy, y1 - oy), slice(x0 - ox, x1 - ox))
+        if not _alpha_close(a.alpha[D], ta[T], skip=zd[T]):
+            rej["alpha"] += 1
+            return None
+    ry, rx = np.nonzero(tring)
+    dy, dx = ry - oy, rx - ox
+    sel = np.zeros(len(dy), dtype=bool)
+    if sel.size:
+        ok = (dy >= 0) & (dy < dh) & (dx >= 0) & (dx < dw)
+        sel[ok] = dcore[dy[ok], dx[ok]] & a.known[dy[ok], dx[ok]]
+    ry2, rx2, dy2, dx2 = ry[sel], rx[sel], dy[sel], dx[sel]
+    n_cmp = int(len(dy2))
+    rej["px_min"] = n_cmp if rej["px_min"] is None else min(rej["px_min"], n_cmp)
+    if n_cmp < MIN_GATE_PIXELS:
+        rej["px"] += 1
+        return None
+    diff = np.abs(tr[ry2, rx2].astype(np.int16) - a.rgb[dy2, dx2].astype(np.int16)).max(axis=1)
+    med = float(np.median(diff))
+    rej["med_min"] = med if rej["med_min"] is None else min(rej["med_min"], med)
+    if med > ASSIGNED_RIM_MEDIAN_MAX:                        # the donor's outline colours do not agree with the cell
+        rej["colour"] += 1
+        return None
+    both = vis_d[dy2, dx2] | vis_t[ry2, rx2]
+    amad = float(np.abs(a.alpha[dy2, dx2].astype(np.int16) - ta[ry2, rx2].astype(np.int16))[both].mean()) if both.any() else 0.0
+    key = (round(med, 2), -fit, round(amad, 2), 0 if (dh, dw) == (th, tw) else 1)   # colour first, then silhouette
+    m = BankMatch(a.entry_id, a.rgb, a.known, a.shared, float((diff <= GATE_LEVEL).mean()), n_cmp, True, a.alpha)
+    return key, m, (ox, oy)
 
 
 def _pick_assigned(assigned: "BankMatch | None", rgb: np.ndarray, alpha: np.ndarray, zone: np.ndarray, t: Rect,
                    stats: dict | None = None):
-    """Best approved frame for tile ``t`` among ``assigned`` and its alternatives: exact size first (as before), otherwise a
-    donor up to ALIGN_TOL_PX larger or smaller, shifted so that the silhouettes agree. The same tests as before apply on
-    the overlap (alpha shape close, colours agree outside the text zones). Returns (BankMatch, (dx, dy)) or None.
-    ``stats`` (optional) receives the reasons when nothing qualifies (see sibling_misses.csv)."""
+    """Best approved frame for tile ``t`` among ``assigned`` and its alternatives (the cell's group and family): the
+    donor is placed on the cell by the frame body of the asset, so a 264x82 cell can use a 270x77 donor. Silhouette
+    and outline colours are checked on the aligned overlap, outside the text zones. Returns (BankMatch, (dx, dy)) or
+    None. ``stats`` (optional) receives the reasons when nothing qualifies (see sibling_misses.csv)."""
     if assigned is None:
         if stats is not None:
             stats["sibling_count"] = 0
         return None
     cands = [assigned] + list(getattr(assigned, "alternatives", None) or [])
     ta, tr = _crop(alpha, t), _crop(rgb, t)
-    th, tw = ta.shape
-    vis_t = ta > TILE_ALPHA_LEVEL
-    n_vis = max(int(vis_t.sum()), 1)
-    zd = None
+    tcore_full = _core_of(ta)
+    tbody = _body_bbox(tcore_full)
+    tcore = _body_only(tcore_full, tbody)
+    zd = cv2.dilate(_crop(zone, t).astype(np.uint8), np.ones((2 * BANK_ZONE_DILATE_PX + 1,) * 2, np.uint8)) > 0
+    ring_all = _rim_ring(tcore)
+    ring_zone = ring_all & ~zd
+    tring = ring_zone if int(ring_zone.sum()) >= MIN_GATE_PIXELS else ring_all    # a text zone can cover the whole cell
+    al = _TileAlign(ta, zd, tcore, tbody)
+    own: dict[str, tuple] = {}
+
+    def geom(eid: str):
+        """(body core, colour ring, body bbox) of the candidate with this entry_id; computed once per id."""
+        if eid not in own:
+            for a in cands:
+                if a is not None and a.entry_id == eid:
+                    core = _core_of(a.alpha)
+                    body = _body_bbox(core)
+                    body_core = _body_only(core, body)
+                    own[eid] = (body_core, _rim_ring(body_core), body)
+                    break
+        return own[eid]
+
+    rej = _rej()
     best = None
-    n_size = n_alpha = n_colour = 0
-    min_cmp = None
-    best_med = None
     sizes: list[str] = []
     for a in cands:
         if a is None or a.alpha is None:
             continue
-        dh, dw = a.alpha.shape
-        sizes.append(f"{dw}x{dh}")
-        if abs(dh - th) > ALIGN_TOL_H_PX or abs(dw - tw) > ALIGN_TOL_PX:
-            continue
-        n_size += 1
-        if zd is None:
-            zd = cv2.dilate(_crop(zone, t).astype(np.uint8), np.ones((2 * BANK_ZONE_DILATE_PX + 1,) * 2, np.uint8)) > 0
-        vis_d = a.alpha > TILE_ALPHA_LEVEL
-        ok_alpha = ok_colour = False
-        for oy in _offsets(th, dh):
-            for ox in _offsets(tw, dw):
-                x0, x1, y0, y1 = max(0, ox), min(tw, dw + ox), max(0, oy), min(th, dh + oy)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                T = (slice(y0, y1), slice(x0, x1))
-                D = (slice(y0 - oy, y1 - oy), slice(x0 - ox, x1 - ox))
-                if not _alpha_close(a.alpha[D], ta[T], skip=zd[T]):
-                    continue
-                out_t = vis_t.copy()
-                out_t[T] = False
-                extra = max(int((out_t & ~zd).sum()), int(vis_d.sum() - vis_d[D].sum()))   # tile pixels outside the donor count unless they are text
-                if extra > ALIGN_EXTRA_FRAC * n_vis:
-                    continue
-                ok_alpha = True
-                both = (a.alpha[D] > TILE_ALPHA_LEVEL) | (ta[T] > TILE_ALPHA_LEVEL)
-                amad = float(np.abs(a.alpha[D].astype(np.int16) - ta[T].astype(np.int16))[both].mean()) if both.any() else 0.0
-                cmp_px = ~zd[T] & a.known[D] & vis_t[T]
-                n_cmp = int(cmp_px.sum())
-                min_cmp = n_cmp if min_cmp is None else min(min_cmp, n_cmp)
-                if n_cmp < MIN_GATE_PIXELS:
-                    continue
-                diff = np.abs(a.rgb[D][cmp_px].astype(np.int16) - tr[T][cmp_px].astype(np.int16)).max(axis=1)
-                med = float(np.median(diff))
-                best_med = med if best_med is None else min(best_med, med)
-                if med > ASSIGNED_RIM_MEDIAN_MAX:                       # the donor's colours do not agree with the cell
-                    continue
-                ok_colour = True
-                key = (0 if (dh, dw) == (th, tw) else 1, round(amad, 1), med)     # exact size first, then best silhouette, then colour
-                if best is None or key < best[0]:
-                    m = BankMatch(a.entry_id, a.rgb, a.known, a.shared, float((diff <= GATE_LEVEL).mean()), n_cmp, True, a.alpha)
-                    best = (key, m, (ox, oy))
-        if not ok_alpha:
-            n_alpha += 1
-        elif not ok_colour:
-            n_colour += 1
+        sizes.append(f"{a.alpha.shape[1]}x{a.alpha.shape[0]}")
+        r = _score_donor(a, tr, al, tring, geom, rej)
+        if r is not None and (best is None or r[0] < best[0]):
+            best = r
     if best is None and stats is not None:
-        stats.update({"sibling_count": len(cands), "sibling_same_size_tiles": n_size, "sibling_alpha_rejected": n_alpha,
-                      "sibling_colour_rejected": n_colour, "sibling_entry_id": f"tile {tw}x{th}; donors {','.join(sizes[:8])}"})
-        if min_cmp is not None:
-            stats["sibling_gate_pixels_min"] = min_cmp
-        if best_med is not None:
-            stats["sibling_voted_frac"] = round(best_med, 2)
+        stats.update({"sibling_count": len(cands), "sibling_body_rejected": rej["body"],
+                      "sibling_shape_rejected": rej["shape"], "sibling_alpha_rejected": rej["alpha"],
+                      "sibling_colour_rejected": rej["colour"],
+                      "sibling_entry_id": f"tile {ta.shape[1]}x{ta.shape[0]}; donors {','.join(sizes[:8])}"})
+        if rej["px_min"] is not None:
+            stats["sibling_gate_pixels_min"] = rej["px_min"]
+        if rej["med_min"] is not None:
+            stats["sibling_voted_frac"] = round(rej["med_min"], 2)
     return None if best is None else (best[1], best[2])
 
 
@@ -604,9 +789,9 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                      region: int = 0, assigned: "BankMatch | None" = None) -> SiblingResult | SiblingMiss:
     """Stamp a frame a person approved (SiblingBank.approve) onto ``region_mask``.
 
-    ``assigned``: the approved frame the donor ranker's group gave to this cell (SiblingBank.assigned_entry). It is
-    used for a tile of the same size whose shape is close (_alpha_close) even where the strict colour gate of
-    bank.match would refuse; any other tile falls back to bank.match as before.
+    ``assigned``: the approved frames the donor ranker's group gave to this cell (SiblingBank.assigned_entry). The donor
+    is placed on the tile by the frame body of the asset, so its crop size does not have to match the tile's; a tile
+    whose group has no usable frame falls back to any approved frame in the bank (SiblingBank.match_aligned).
 
     The donor is a complete clean cell, so it also covers cells whose text sits somewhere else. A frame
     qualifies only if shape and colours match (same gate as the sibling bank); a region on several tiles is
@@ -636,6 +821,7 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     ids: list[str] = []
     agrees: list[float] = []
     skipped = 0
+    side_px = 0
     first_miss: SiblingMiss | None = None
     used_assigned = False
     shifted: list[str] = []
@@ -648,8 +834,9 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
             entry, shift = picked
             used_assigned = True
         if entry is None:
-            entry = bank.match(rgb, alpha, t, _crop(zone, t), approved_only=True)
-            shift = (0, 0)
+            picked = bank.match_aligned(rgb, alpha, t, _crop(zone, t), diag)   # any approved frame, placed on the asset
+            if picked is not None:
+                entry, shift = picked
         if entry is None:
             if first_miss is None:
                 first_miss = SiblingMiss("no_frame_donor", {"sibling_tile": f"{t[0]},{t[1]}", **diag,
@@ -666,10 +853,20 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         th_, tw_ = t[3] - t[1] + 1, t[2] - t[0] + 1
         above = ~inside & (dy < 0)
         unk = inside & ~known
-        if (~inside & ~above).any():                           # outside the donor on a side or below: do not guess
-            return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
-                                                    "sibling_hole_frac": round(float(1.0 - known.mean()), 4),
-                                                    "sibling_skipped_px": f"side_out={int((~inside & ~above).sum())}"})
+        side = ~inside & ~above                            # cell pixels beside the donor crop (not above it)
+        n_side = int(side.sum())
+        strip = 0
+        if n_side:
+            mx = np.zeros((th_, tw_), dtype=bool)
+            mx[ty, tx] = side
+            strip = max(max(_run_limit(mx[:, c]) for c in range(tw_)),
+                        max(_run_limit(mx[r, :]) for r in range(th_)))
+            if strip > ASSIGNED_SIDE_OUT_PX:                   # wider than a strip: this tile is not the donor's frame
+                return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
+                                                        "sibling_hole_frac": round(float(1.0 - known.mean()), 4),
+                                                        "sibling_skipped_px": f"side_out={n_side} strip={strip}"})
+            skipped += n_side                                  # a thin strip is left as it is (neighbour territory)
+        side_px += n_side
         n_guess = int(unk.sum())
         if n_guess > MAX_DONOR_GUESS_TILE_FRAC * th_ * tw_:
             return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
@@ -677,6 +874,9 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                                                     "sibling_skipped_px": f"unknown_in={n_guess} limit={int(MAX_DONOR_GUESS_TILE_FRAC * th_ * tw_)}"})
         vals = np.zeros((len(ty), 3), np.uint8)
         vals[known] = entry.rgb[dy[known], dx[known]]
+        cont_ok = np.zeros((th_, tw_), bool)                   # pixels whose colour came from continuing the edge
+        cont_rgb = np.zeros((th_, tw_, 3), np.uint8)
+        cont_a = np.zeros((th_, tw_), np.uint8)
         if n_guess:                                            # estimate the unknown rim from known donor pixels around it
             yy, xx = np.mgrid[0:th_, 0:tw_]
             ddy, ddx = yy - shift[1], xx - shift[0]
@@ -690,8 +890,55 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
             dist_hole = cv2.distanceTransform((~holes_t).astype(np.uint8), cv2.DIST_L2, 3)
             guarded = src & (dist_hole > HOLE_GUARD_PX)
             use_src = guarded if guarded.sum() >= 50 else src
+            if EDGE_CONTINUE and entry.alpha is not None:      # continue the frame edge sideways instead of blurring it:
+                # The unknown rows of a donor are its TOP edge (the label covered it in every bank member).
+                # Measured distance to the nearest known pixel: in the pixel's own row p50 11..18, p90 19..25;
+                # in its own column p50 4, p90 23..28, max 59.
+                def _edge_source(known_idx: np.ndarray, want_idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                    """For every wanted index of one line (a row or a column): the known index to continue from and
+                    its distance. The known pixel FURTHER ALONG the line (right in a row, below in a column) wins a
+                    tie up to EDGE_CONTINUE_TIE_PX: the frame profile runs past the corner to the right, and in a
+                    column the frame ink below the strip beats the label side above it."""
+                    far = np.iinfo(np.int32).max
+                    pos = np.searchsorted(known_idx, want_idx)
+                    back = known_idx[np.clip(pos - 1, 0, known_idx.size - 1)]
+                    fwd = known_idx[np.clip(pos, 0, known_idx.size - 1)]
+                    d_back = np.where(pos > 0, want_idx - back, far)
+                    d_fwd = np.where(pos < known_idx.size, fwd - want_idx, far)
+                    take = d_fwd <= d_back + EDGE_CONTINUE_TIE_PX
+                    return np.where(take, fwd, back), np.where(take, d_fwd, d_back)
+
+                for r in range(th_):                           # rows first: a strip pixel usually has the edge in
+                    kx = np.flatnonzero(src[r])                # its own row; the column pass catches the rest
+                    hx = np.flatnonzero(holes_t[r])
+                    if not kx.size or not hx.size:
+                        continue
+                    srcx, dist = _edge_source(kx, hx)
+                    good = dist <= EDGE_CONTINUE_PX
+                    if not good.any():
+                        continue
+                    c, s = hx[good], srcx[good]
+                    cont_ok[r, c] = True
+                    cont_rgb[r, c] = base[r, s]
+                    cont_a[r, c] = entry.alpha[r - shift[1], s - shift[0]]   # the glow alpha of that pixel, not 0
+                for col in range(tw_):
+                    ky = np.flatnonzero(src[:, col])
+                    hy = np.flatnonzero(holes_t[:, col] & ~cont_ok[:, col])
+                    if not ky.size or not hy.size:
+                        continue
+                    srcy, dist = _edge_source(ky, hy)
+                    good = dist <= EDGE_CONTINUE_PX
+                    if not good.any():
+                        continue
+                    rr, sy = hy[good], srcy[good]
+                    cont_ok[rr, col] = True
+                    cont_rgb[rr, col] = base[sy, col]
+                    cont_a[rr, col] = entry.alpha[sy - shift[1], col - shift[0]]
+                base[cont_ok] = cont_rgb[cont_ok]              # the smoothing may build on the continued pixels
+                use_src = use_src | cont_ok
             fill = np.zeros((th_, tw_, 3), np.float32)
-            todo = holes_t.copy()
+            fill[cont_ok] = cont_rgb[cont_ok]
+            todo = holes_t & ~cont_ok
             for sigma in HOLE_SIGMAS:
                 est, den = _smooth_estimate(base, use_src, sigma)
                 okm = todo & (den >= HOLE_MIN_SUPPORT)
@@ -710,10 +957,30 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
             guessed += n_guess
         if shift != (0, 0) or (dh, dw) != (th_, tw_):
             shifted.append(f"{shift[0]},{shift[1]}")
-        out_rgb[ys[inside], xs[inside]] = vals[inside]
+        out_rgb[ys[inside], xs[inside]] = vals[inside]              # verified donor colours, holes estimated (see above)
+        # the frame INK area = everything at or below the top edge of the donor's own body (measured on the donor,
+        # not on the crop) widened by the rim: above it sits the label, below it the frame with its edge glow and the
+        # cell's own drop shadow, which must keep its alpha (measured: a 2..4 px strip left of the frame has cell
+        # alpha 212..255 while the donor has 25..33 there -> 33..110 px haze per cell when the donor alpha wins).
+        ink = np.zeros((th_, tw_), dtype=bool)
+        if OVERLAY_FULL_TILE and KEEP_CELL_ALPHA_IN_BODY and entry.alpha is not None:
+            db = _body_bbox(_core_of(entry.alpha))
+            y0 = max(0, db[1] + shift[1] - ASSIGNED_RIM_PX)
+            if y0 < th_:
+                ink[y0:, :] = True
+        if OVERLAY_FULL_TILE and entry.alpha is not None:           # the whole donor rectangle is laid over the cell:
+            new_a = entry.alpha[dy[inside], dx[inside]].copy()
+            if cont_ok.any():                                       # a continued edge pixel carries the alpha of the
+                m = cont_ok[ty[inside], tx[inside]]                 # known pixel it was copied from (the donor has 0 there)
+                new_a[m] = cont_a[ty[inside][m], tx[inside][m]]
+            if KEEP_CELL_ALPHA_IN_BODY:                             # inside the frame body an opaque cell pixel stays
+                ca = alpha[ys[inside], xs[inside]]                  # opaque: the donor only has glow left there
+                m = ink[ty[inside], tx[inside]] & (ca > new_a)
+                new_a[m] = ca[m]
+            out_alpha[ys[inside], xs[inside]] = new_a               # its alpha, not the mask edge
         if CLEAR_ALPHA_ABOVE_DONOR and above.any():
             out_alpha[ys[above], xs[above]] = 0
-        if above.any():                                        # label above the donor: paint with the surrounding background
+        if above.any() and not OVERLAY_FULL_TILE:                   # old path: paint the label area with the background
             bg_known = (alpha > TILE_ALPHA_LEVEL) == False                     # outside the frame silhouette
             bg_known &= ~region_mask & ~zone
             if bg_known.sum() >= 50:
@@ -731,7 +998,7 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     meta = {"sibling_entry_id": "+".join(dict.fromkeys(ids)), "sibling_parts": len(parts), "sibling_skipped_px": skipped,
             "sibling_donor_agree": round(float(min(agrees)), 4), "sibling_bank_frac": round(float(stamped.sum()) / total, 4),
             "sibling_hole_frac": 0.0, "sibling_donor_assigned": int(used_assigned),
-            "sibling_donor_shift": ";".join(shifted)}
+            "sibling_donor_shift": ";".join(shifted), "sibling_side_out_px": side_px}
     meta["sibling_guessed_px"] = guessed
     meta["sibling_hole_frac"] = round(guessed / max(total, 1), 4)
     return SiblingResult(out_rgb, out_alpha, stamped, np.zeros_like(region_mask), meta)
@@ -968,6 +1235,57 @@ class SiblingBank:
             with self._lock:
                 self._seen[best.entry_id] = self._seen.get(best.entry_id, 0) + 1
         return best
+
+    def entry_geom(self, eid: str) -> tuple[np.ndarray, np.ndarray, Rect]:
+        """(frame-body core, its outline ring, body bbox) of a bank entry: the geometry of the ASSET, independent of the
+        crop a cell has. The label pixels of a cell are outside its body; a bank entry has no label at all."""
+        cache = self.__dict__.setdefault("_geom_cache", {})
+        if eid not in cache:
+            patch, _known, _shared = self._load(eid)
+            body = _body_bbox(_core_of(patch[..., 3]))
+            body_core = _body_only(_core_of(patch[..., 3]), body)
+            cache[eid] = (body_core, _rim_ring(body_core), body)
+        return cache[eid]
+
+    def match_aligned(self, rgb: np.ndarray, alpha: np.ndarray, tile: Rect, zone_tile: np.ndarray,
+                      stats: dict | None = None) -> tuple[BankMatch, tuple[int, int]] | None:
+        """The approved frame whose asset fits this tile, placed by the frame body rather than by the crop size (a 264x82
+        cell can use a 270x77 donor). See _score_donor for the tests; ``stats`` (optional) receives the rejection counts."""
+        if not self._entries:
+            return None
+        ta, tr = _crop(alpha, tile), _crop(rgb, tile)
+        zd = cv2.dilate(zone_tile.astype(np.uint8), np.ones((2 * BANK_ZONE_DILATE_PX + 1,) * 2, np.uint8)) > 0
+        tcore_full = _core_of(ta)
+        tbody = _body_bbox(tcore_full)
+        tcore = _body_only(tcore_full, tbody)
+        ring_all = _rim_ring(tcore)
+        ring_zone = ring_all & ~zd
+        tring = ring_zone if int(ring_zone.sum()) >= MIN_GATE_PIXELS else ring_all    # text zone over the whole cell: still compare the outline
+        al = _TileAlign(ta, zd, tcore, tbody)
+        rej = _rej()
+        best = None
+        n_seen = 0
+        for eid, meta in self._entries.items():
+            if not meta.get("approved") or int(meta.get("bad", 0)) > int(meta.get("ok", 0)):
+                continue
+            patch, known, shared = self._load(eid)
+            a = BankMatch(eid, patch[..., :3], known, shared, 1.0, int(known.sum()), True, patch[..., 3])
+            n_seen += 1
+            r = _score_donor(a, tr, al, tring, self.entry_geom, rej)
+            if r is not None and (best is None or r[0] < best[0]):
+                best = r
+        if stats is not None:
+            stats.update({"sibling_bank_candidates": n_seen, "sibling_bank_shape_rejected": rej["body"] + rej["shape"],
+                          "sibling_bank_alpha_rejected": rej["alpha"], "sibling_bank_colour_rejected": rej["colour"]})
+            if rej["px_min"] is not None:
+                stats["sibling_bank_gate_pixels_min"] = rej["px_min"]
+            if rej["med_min"] is not None:
+                stats["sibling_bank_voted_frac"] = round(rej["med_min"], 2)
+        if best is None:
+            return None
+        with self._lock:
+            self._seen[best[1].entry_id] = self._seen.get(best[1].entry_id, 0) + 1
+        return best[1], best[2]
 
     def assigned_entry(self, source_image: str, region: int) -> BankMatch | None:
         """The approved frames that the donor ranker's group (and, with frame_families.py, the cell's family) gave to this

@@ -198,6 +198,9 @@ def _log_sibling_miss(out_dir: Path, image: str, region: int, reason: str, meta:
     """One row per region the sibling method refused (sibling_misses.csv in the run folder)."""
     path = out_dir / "sibling_misses.csv"
     fields = ["image", "region", "method", "reason", "sibling_count", "sibling_same_size_tiles", "sibling_alpha_rejected",
+              "sibling_body_rejected", "sibling_shape_rejected", "sibling_bank_candidates", "sibling_bank_shape_rejected",
+              "sibling_bank_alpha_rejected", "sibling_bank_colour_rejected", "sibling_bank_gate_pixels_min",
+              "sibling_bank_voted_frac", "sibling_side_out_px",
               "sibling_colour_rejected", "sibling_gate_pixels_min", "sibling_voted_frac", "sibling_hole_frac",
               "sibling_changed_frac", "sibling_entry_id", "sibling_bank_frac", "sibling_parts", "sibling_off_tile_frac",
               "sibling_tiles_in_image", "sibling_region_visible_frac", "sibling_biggest_tile_px", "sibling_region_px",
