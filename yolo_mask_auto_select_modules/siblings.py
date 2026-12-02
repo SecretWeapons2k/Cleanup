@@ -68,6 +68,8 @@ Rect = tuple[int, int, int, int]            # x1, y1, x2, y2 inclusive
 
 TILE_ALPHA_LEVEL = 15        # alpha above this is "opaque" when looking for tiles
 TILE_MIN_PX = 400            # a connected opaque area needs this many pixels to be a tile
+TILE_NECK_FRAC = 0.15        # column of a blob with fewer visible rows than this share of its median column is a neck
+TILE_NECK_MIN_SIDE_W = 60    # ... and both sides of the neck are at least this wide (px) and carry TILE_MIN_PX pixels
 SIZE_TOL_PX = 0              # tiles of a group must have exactly the same size
 ALPHA_SAME_LEVEL = 2         # alpha difference that still counts as the same silhouette
 ALPHA_SAME_FRAC = 0.995      # share of the tile that must have the same alpha
@@ -119,11 +121,49 @@ class SiblingMiss:
 
 # ----------------------------------------------------------------------------- tiles
 
-def find_tiles(alpha: np.ndarray) -> list[Rect]:
-    """Opaque connected areas (sprites) as rects. Works without any text information."""
-    n, _lab, st, _c = cv2.connectedComponentsWithStats((alpha > TILE_ALPHA_LEVEL).astype(np.uint8), connectivity=8)
+def _tile_rects(mask: np.ndarray) -> list[Rect]:
+    """Bounding rects of the connected areas of an opaque mask."""
+    n, _lab, st, _c = cv2.connectedComponentsWithStats(mask, connectivity=8)
     return [(int(st[i, 0]), int(st[i, 1]), int(st[i, 0] + st[i, 2] - 1), int(st[i, 1] + st[i, 3] - 1))
             for i in range(1, n) if st[i, 4] >= TILE_MIN_PX]
+
+
+def find_tiles(alpha: np.ndarray) -> list[Rect]:
+    """Opaque connected areas (sprites) as rects. Works without any text information.
+
+    Frames that only touch through a thin glowing neck are separated at the neck: a run of columns holding far
+    fewer visible rows than the blob's median column, with both sides being substantial parts of the blob. Without
+    the cut, frames that glow into each other merge into one blob no donor matches (m006: four 264x71 frames became
+    one 1056x71 tile). Ragged blob edges (low columns next to the border) are not necks: both sides have to be
+    TILE_NECK_MIN_SIDE_W wide and carry TILE_MIN_PX pixels."""
+    op = (alpha > TILE_ALPHA_LEVEL).astype(np.uint8)
+    if TILE_NECK_FRAC <= 0:
+        return _tile_rects(op)
+    n, lab, st, _c = cv2.connectedComponentsWithStats(op, connectivity=8)
+    cut = op.copy()
+    for i in range(1, n):
+        if st[i, 4] < TILE_MIN_PX:
+            continue
+        x, y, w, h = int(st[i, 0]), int(st[i, 1]), int(st[i, 2]), int(st[i, 3])
+        if w < 2 * TILE_NECK_MIN_SIDE_W:
+            continue
+        sub = lab[y:y + h, x:x + w] == i
+        colcnt = sub.sum(axis=0)
+        med = float(np.median(colcnt))
+        low = colcnt <= TILE_NECK_FRAC * med
+        a = 0
+        while a < w:
+            if not low[a]:
+                a += 1
+                continue
+            b = a
+            while b + 1 < w and low[b + 1]:
+                b += 1
+            if a > 0 and b < w - 1 and min(a, w - 1 - b) >= TILE_NECK_MIN_SIDE_W \
+                    and colcnt[:a].sum() >= TILE_MIN_PX and colcnt[b + 1:].sum() >= TILE_MIN_PX:
+                cut[y:y + h, x + a:x + b + 1] &= (~sub[:, a:b + 1]).astype(np.uint8)
+            a = b + 1
+    return _tile_rects(cut)
 
 
 def _size(r: Rect) -> tuple[int, int]:
@@ -498,8 +538,6 @@ def _pick_assigned(assigned: "BankMatch | None", rgb: np.ndarray, alpha: np.ndar
     zd = None
     best = None
     n_size = n_alpha = n_colour = 0
-    extra_min = None
-    dbg_best = None
     min_cmp = None
     best_med = None
     sizes: list[str] = []
@@ -522,21 +560,11 @@ def _pick_assigned(assigned: "BankMatch | None", rgb: np.ndarray, alpha: np.ndar
                     continue
                 T = (slice(y0, y1), slice(x0, x1))
                 D = (slice(y0 - oy, y1 - oy), slice(x0 - ox, x1 - ox))
-                _ae, _at = a.alpha[D], ta[T]
-                _ins = ((_ae > TILE_ALPHA_LEVEL) | (_at > TILE_ALPHA_LEVEL)) & ~zd[T]
-                _n = max(int(_ins.sum()), 1)
-                _mm = ((_ae >= 128) != (_at >= 128)) & ~zd[T]
-                _core = float(_mm.sum()) / _n
-                _mean = float(np.abs(_ae.astype(np.int16) - _at.astype(np.int16))[_ins].mean()) if _ins.any() else 0.0
-                if dbg_best is None or _core < dbg_best[0]:
-                    _rows = np.where(_mm.any(axis=1))[0]
-                    dbg_best = (_core, _mean, ox, oy, int(_mm.sum()), (int(_rows.min()) + y0, int(_rows.max()) + y0) if len(_rows) else (-1, -1), (_ae.copy(), _at.copy(), _mm.copy()))
                 if not _alpha_close(a.alpha[D], ta[T], skip=zd[T]):
                     continue
                 out_t = vis_t.copy()
                 out_t[T] = False
                 extra = max(int((out_t & ~zd).sum()), int(vis_d.sum() - vis_d[D].sum()))   # tile pixels outside the donor count unless they are text
-                extra_min = extra if extra_min is None else min(extra_min, extra)
                 if extra > ALIGN_EXTRA_FRAC * n_vis:
                     continue
                 ok_alpha = True
@@ -564,27 +592,6 @@ def _pick_assigned(assigned: "BankMatch | None", rgb: np.ndarray, alpha: np.ndar
     if best is None and stats is not None:
         stats.update({"sibling_count": len(cands), "sibling_same_size_tiles": n_size, "sibling_alpha_rejected": n_alpha,
                       "sibling_colour_rejected": n_colour, "sibling_entry_id": f"tile {tw}x{th}; donors {','.join(sizes[:8])}"})
-        stats["sibling_skipped_px"] = -1 if extra_min is None else extra_min   # DEBUG: kleinstes extra
-        if dbg_best is not None:
-            stats["sibling_parts"] = "ox=%d oy=%d core=%.4f mean=%.2f mismatch_px=%d tile_rows=%d-%d" % (dbg_best[2], dbg_best[3], dbg_best[0], dbg_best[1], dbg_best[4], dbg_best[5][0], dbg_best[5][1])
-            _seen = globals().setdefault("_DBG_SEEN", set())
-            _k = (tw, th, round(dbg_best[0], 4))
-            if _k not in _seen and len(_seen) < 8:
-                _seen.add(_k)
-                _ae2, _at2, _mm2 = dbg_best[6]
-                _d = np.abs(_ae2.astype(np.int16) - _at2.astype(np.int16))
-                _red = cv2.cvtColor(_at2, cv2.COLOR_GRAY2BGR)
-                _red[_mm2] = (0, 0, 255)
-                _pan = [cv2.cvtColor(_ae2, cv2.COLOR_GRAY2BGR), cv2.cvtColor(_at2, cv2.COLOR_GRAY2BGR),
-                        cv2.cvtColor(np.clip(_d * 4, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), _red]
-                _sep = np.full((_ae2.shape[0], 4, 3), 90, np.uint8)
-                _img = np.hstack([x for q in _pan for x in (q, _sep)][:-1])
-                _img = cv2.resize(_img, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
-                import pathlib as _pl
-                _dir = _pl.Path.home() / "cleanup_compare" / "alpha_dbg"
-                _dir.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(_dir / f"tile{tw}x{th}_donor{dw}x{dh}_core{dbg_best[0]:.4f}.png"), _img)
-        stats["sibling_biggest_tile_px"] = int(ALIGN_EXTRA_FRAC * n_vis)       # DEBUG: Limit
         if min_cmp is not None:
             stats["sibling_gate_pixels_min"] = min_cmp
         if best_med is not None:
@@ -695,21 +702,6 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                 last = todo & (den > 0.02)
                 fill[last] = est[last]
                 todo &= ~last
-            if todo.any():
-                _k = (tw_, th_, int(todo.sum()) // 50)
-                _sd = globals().setdefault("_SUP_SEEN", set())
-                if _k not in _sd and len(_sd) < 6:
-                    _sd.add(_k)
-                    import pathlib as _pl
-                    _v = np.zeros((th_, tw_, 3), np.uint8)
-                    _v[src] = (110, 110, 110)
-                    _v[guarded] = (200, 200, 200)
-                    _v[holes_t] = (0, 255, 255)
-                    _v[todo] = (0, 0, 255)
-                    _v = cv2.resize(_v, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
-                    _dd = _pl.Path.home() / "cleanup_compare" / "support_dbg"
-                    _dd.mkdir(parents=True, exist_ok=True)
-                    cv2.imwrite(str(_dd / f"tile{tw_}x{th_}_holes{int(holes_t.sum())}_unsup{int(todo.sum())}_src{int(src.sum())}_guarded{int(guarded.sum())}.png"), _v)
             if todo.any():                                     # no support nearby: do not invent
                 return SiblingMiss("donor_incomplete", {"sibling_entry_id": entry.entry_id,
                                                         "sibling_hole_frac": round(float(1.0 - known.mean()), 4),
@@ -721,13 +713,6 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         out_rgb[ys[inside], xs[inside]] = vals[inside]
         if CLEAR_ALPHA_ABOVE_DONOR and above.any():
             out_alpha[ys[above], xs[above]] = 0
-        _top = np.zeros((th_, tw_), bool)
-        _top[:max(shift[1], 0), :] = True
-        _vis_top = (_crop(alpha, t) > TILE_ALPHA_LEVEL) & _top
-        _in_mask_top = _crop(region_mask, t) & _top
-        print(f"[ABOVE] region={region} tile={tw_}x{th_} shift={shift} above_in_mask={int(above.sum())} "
-              f"top_rows_visible={int(_vis_top.sum())} top_rows_in_mask={int(_in_mask_top.sum())} "
-              f"visible_not_in_mask={int((_vis_top & ~_in_mask_top).sum())}")
         if above.any():                                        # label above the donor: paint with the surrounding background
             bg_known = (alpha > TILE_ALPHA_LEVEL) == False                     # outside the frame silhouette
             bg_known &= ~region_mask & ~zone
@@ -736,11 +721,6 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                 ay, ax = ys[above], xs[above]
                 okb = den_bg[ay, ax] > 0.02
                 out_rgb[ay[okb], ax[okb]] = np.clip(np.rint(est_bg[ay[okb], ax[okb]]), 0, 255).astype(np.uint8)
-                _f = out_rgb[ay[okb], ax[okb]].astype(int)
-                print(f"[FILL] region={region} above={len(ay)} filled={int(okb.sum())} bg_support_px={int(bg_known.sum())} "
-                      f"fill_mean={_f.mean(axis=0).round(0).tolist() if len(_f) else None} "
-                      f"orig_mean={rgb[ay, ax].astype(int).mean(axis=0).round(0).tolist()} "
-                      f"den_min={float(den_bg[ay, ax].min()):.3f}")
         stamped |= sub
         ids.append(entry.entry_id)
         agrees.append(entry.agree)
