@@ -514,7 +514,7 @@ OVERLAY_FULL_TILE = True           # frame donor: the donor's own alpha decides 
 EDGE_CONTINUE = True               # frame donor: an unknown strip of the donor (its top edge was covered by the label) is filled by continuing the edge profile horizontally from the nearest known pixel of the same row, instead of blurring it
 EDGE_CONTINUE_PX = 32              # how far the profile reaches: measured distance to the nearest known pixel in the same donor row - per row 4..11 (the rows that really carry the frame edge) p50 11..18, p90 19..25, max 26..51; rows 0..2 need 33..79 and stay with the smoothing
 EDGE_CONTINUE_TIE_PX = 2           # a known pixel on the left may win over the right one only if it is this much closer
-KEEP_CELL_ALPHA_IN_BODY = True     # frame donor: inside the donor's own body box the cell's alpha wins over the donor's, because the donor has only glow there (measured: 262..324 px per cell of the frame outline become semi-transparent when the donor alpha is pasted, 0 px when the cell alpha is kept; the haze rows are 15..22 = the top edge and its corner arcs)
+KEEP_CELL_ALPHA_IN_BODY = False     # frame donor: inside the donor's own body box the cell's alpha wins over the donor's, because the donor has only glow there (measured: 262..324 px per cell of the frame outline become semi-transparent when the donor alpha is pasted, 0 px when the cell alpha is kept; the haze rows are 15..22 = the top edge and its corner arcs)
 ALIGN_EXTRA_FRAC = 0.12      # visible pixels of either side outside the overlap (the crop difference itself) may be this share of the tile
 
 # What decides is the ASSET (the frame), not the size of the crop: the same asset is cropped 264x82 or 270x88
