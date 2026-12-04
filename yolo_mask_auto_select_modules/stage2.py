@@ -51,7 +51,7 @@ from .io_utils import (
 from .cells import USE_CELL_WINDOWS, detect_cell_grid, region_windows, split_plan_for_image
 from .cells import CELLS_VERSION, SPLIT_REGIONS_BY_CELLS
 from .donor import MISS_FIELDS, DonorBank, explain_no_donor, find_donors, stamp
-from .siblings import SiblingBank, SiblingResult, find_tiles, frame_donor_fill, sibling_fill
+from .siblings import SiblingBank, SiblingResult, find_tiles, frame_donor_fill, load_class_donor_map, sibling_fill
 from . import siblings_v1
 from .lama_cell import make_jobs, merge_integrity, paste_region
 from .regions import plan_regions, region_window
@@ -122,6 +122,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Folder of the sibling bank: frames whose background the sibling vote verified, remembered across images (see siblings.py)")
     p.add_argument("--sibling-bank-learn", action="store_true",
                    help="Also save newly verified frame pixels into the sibling bank (used from the NEXT run on)")
+    p.add_argument("--class-donor-map", type=Path, default=None,
+                   help="class_donor_map.json: every cell is stamped with the ONE approved donor of its ground-truth "
+                        "class (see siblings.CLASS_DONOR_MAP). Cells of a class without a donor, and cells whose class "
+                        "donor does not align, are left untouched (misses no_class_donor / class_donor_misaligned). "
+                        "Without this flag the group/family behaviour of before is used.")
     return p.parse_args(argv)
 
 
@@ -197,7 +202,9 @@ def _log_donor_miss(out_dir: Path, image: str, region: int, info: dict[str, Any]
 def _log_sibling_miss(out_dir: Path, image: str, region: int, reason: str, meta: dict[str, Any], method: str = "SIBLING") -> None:
     """One row per region the sibling method refused (sibling_misses.csv in the run folder)."""
     path = out_dir / "sibling_misses.csv"
-    fields = ["image", "region", "method", "reason", "sibling_count", "sibling_same_size_tiles", "sibling_alpha_rejected",
+    fields = ["image", "region", "method", "reason", "sibling_class", "sibling_class_donor", "sibling_class_donor_rejected",
+              "sibling_class_donors_tried",
+              "sibling_count", "sibling_same_size_tiles", "sibling_alpha_rejected",
               "sibling_body_rejected", "sibling_shape_rejected", "sibling_bank_candidates", "sibling_bank_shape_rejected",
               "sibling_bank_alpha_rejected", "sibling_bank_colour_rejected", "sibling_bank_gate_pixels_min",
               "sibling_bank_voted_frac", "sibling_side_out_px",
@@ -329,13 +336,15 @@ def process_image(
                     continue
                 res = frame_donor_fill(original_rgb, original_alpha, region_m, zone, tiles, sibling_bank,
                                        source_image=name, region=k,
-                                       assigned=sibling_bank.assigned_entry(name, k))      # the donor ranker's group donor
+                                       assigned=sibling_bank.assigned_entry(name, k),      # the donor ranker's group donor
+                                       own_extent=(plan.territory == k))    # the cell's own area incl. its label pixels
                 if not isinstance(res, SiblingResult):
                     _log_sibling_miss(out_dir, name, k, res.reason, res.meta, method)
                     continue
-                f_rgb[region_m] = res.rgb[region_m]
-                f_alpha[region_m] = res.alpha[region_m]      # label above the donor: alpha cleared by frame_donor_fill
-                stamped |= region_m
+                write_m = region_m if res.cleared is None else (region_m | res.cleared)
+                f_rgb[write_m] = res.rgb[write_m]
+                f_alpha[write_m] = res.alpha[write_m]      # label above the donor: alpha cleared by frame_donor_fill
+                stamped |= write_m
                 sibling_meta[(method, k)] = res.meta
             masks[method] = stamped                          # only regions that really got a donor keep a tile
             integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
@@ -447,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Unknown/empty --methods: {unknown or args.methods!r}; available: {', '.join(METHODS)}")
         if "FRAME_DONOR" in methods and not args.sibling_bank:
             raise ValueError("FRAME_DONOR needs --sibling-bank DIR with approved frames (python -m yolo_mask_auto_select_modules.frame_donors approve ...)")
+        load_class_donor_map(args.class_donor_map)      # off by default: no map, old behaviour
         selection, stage1_merge = read_selection(stage1_run, args.labels, args.select)
         if not selection:
             raise ValueError("No regions selected (check --select / --labels).")

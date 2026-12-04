@@ -111,6 +111,7 @@ class SiblingResult:
     voted: np.ndarray                      # bool HxW: pixels decided by the vote
     holes: np.ndarray                      # bool HxW: pixels filled by Telea
     meta: dict = field(default_factory=dict)
+    cleared: np.ndarray | None = None      # bool HxW: cell pixels changed outside the stage-1 box mask by the class donor (donor painted / alpha 0)
 
 
 @dataclass
@@ -514,6 +515,7 @@ OVERLAY_FULL_TILE = True           # frame donor: the donor's own alpha decides 
 EDGE_CONTINUE = True               # frame donor: an unknown strip of the donor (its top edge was covered by the label) is filled by continuing the edge profile horizontally from the nearest known pixel of the same row, instead of blurring it
 EDGE_CONTINUE_PX = 32              # how far the profile reaches: measured distance to the nearest known pixel in the same donor row - per row 4..11 (the rows that really carry the frame edge) p50 11..18, p90 19..25, max 26..51; rows 0..2 need 33..79 and stay with the smoothing
 EDGE_CONTINUE_TIE_PX = 2           # a known pixel on the left may win over the right one only if it is this much closer
+CLEAR_CELL_OUTSIDE_DONOR = True    # class donor map: the donor REPLACES the cell - every pixel of this region's own area that lies inside the tile but outside the donor footprint (its purple label text and glow, its drop shadow) gets alpha 0 instead of keeping the original pixels. Needs frame_donor_fill(own_extent=...): without it the old behaviour stays, because stage2 writes only the stage-1 box mask and the label pixels of the cell are not in it.
 KEEP_CELL_ALPHA_IN_BODY = False     # frame donor: inside the donor's own body box the cell's alpha wins over the donor's, because the donor has only glow there (measured: 262..324 px per cell of the frame outline become semi-transparent when the donor alpha is pasted, 0 px when the cell alpha is kept; the haze rows are 15..22 = the top edge and its corner arcs)
 ALIGN_EXTRA_FRAC = 0.12      # visible pixels of either side outside the overlap (the crop difference itself) may be this share of the tile
 
@@ -537,6 +539,51 @@ ASSIGNED_RIM_PX = 4                # colour ring: core pixels this close to the 
 ASSIGNED_SIDE_OUT_PX = 2            # region pixels beside the donor crop: a strip of at most this width may cross
 ASSIGNED_ALIGN_OV_SLACK = 0.02      # shifts that lose up to this share of the best body overlap stay in the race
 ASSIGNED_ALIGN_SAMPLE_PX = 3        # pixels this close to a cell silhouette edge take part in the alignment test
+
+# --- direct class donor (~/cleanup_compare/AGENT_TASK5): one approved donor per ground-truth class.
+# class_donor_map.json (written by ~/cleanup_compare/a5/t1_class_donors.py) maps every cell to its class and every
+# class to ONE bank entry. Default off (CLASS_DONOR_MAP = None) keeps the group/family behaviour of before.
+CLASS_DONOR_MAP = None              # Path | None, set by stage2 --class-donor-map
+_CLASS_DONOR: dict = {"path": None, "cells": {}, "classes": {}}
+
+
+def load_class_donor_map(path) -> dict:
+    """Read the class -> donor map once per process. Without a path nothing is read and every lookup returns None."""
+    global CLASS_DONOR_MAP, _CLASS_DONOR
+    CLASS_DONOR_MAP = None if path is None else Path(path).expanduser()
+    _CLASS_DONOR = {"path": CLASS_DONOR_MAP, "cells": {}, "classes": {}}
+    if CLASS_DONOR_MAP is None:
+        return _CLASS_DONOR
+    if not CLASS_DONOR_MAP.is_file():
+        raise FileNotFoundError(f"class donor map not found: {CLASS_DONOR_MAP}")
+    data = json.loads(CLASS_DONOR_MAP.read_text(encoding="utf-8"))
+    _CLASS_DONOR["classes"] = {k: v for k, v in (data.get("classes") or {}).items()}
+    _CLASS_DONOR["cells"] = {f"{c['image']}#r{int(c['region'])}": c["class"] for c in (data.get("cells") or [])}
+    return _CLASS_DONOR
+
+
+def class_of_cell(source_image: str, region: int) -> str | None:
+    return _CLASS_DONOR["cells"].get(f"{source_image}#r{int(region)}")
+
+
+def class_donor_id(cls: str | None) -> str | None:
+    if not cls:
+        return None
+    return (_CLASS_DONOR["classes"].get(cls) or {}).get("donor")
+
+
+def class_donor_ids(cls: str | None) -> list[str]:
+    """The donor entries of a class in the order they may be tried: the canonical donor first, then the entries the map
+    measured as needed for cells the previous donor cannot align at all (two crop families in one class). A class
+    without a donor (ground truth "ohne Spender") yields an empty list, so its cells are omitted."""
+    if not cls:
+        return []
+    v = _CLASS_DONOR["classes"].get(cls) or {}
+    ids: list[str] = []
+    for eid in [v.get("donor")] + [c.get("entry") for c in (v.get("cover") or [])]:
+        if isinstance(eid, str) and eid and eid not in ids:
+            ids.append(eid)
+    return ids
 
 
 def _core_of(alpha: np.ndarray) -> np.ndarray:
@@ -669,11 +716,16 @@ def _rej() -> dict:
     return {"body": 0, "shape": 0, "alpha": 0, "px": 0, "colour": 0, "px_min": None, "med_min": None}
 
 
-def _score_donor(a: "BankMatch", tr: np.ndarray, al: "_TileAlign", tring: np.ndarray, geom, rej: dict):
+def _score_donor(a: "BankMatch", tr: np.ndarray, al: "_TileAlign", tring: np.ndarray, geom, rej: dict,
+                 colour_gate: bool = True):
     """One approved frame against one tile: the donor is placed by its frame body (its crop size is irrelevant), then
     the silhouette and the outline colours outside the text zones are checked. Returns ((key), BankMatch, (ox, oy))
     or None; ``rej`` counts the reasons (they end up in sibling_misses.csv) and ``geom(eid)`` gives the donor's
-    (body core, outline ring, body bbox)."""
+    (body core, outline ring, body bbox).
+
+    ``colour_gate`` False = SILHOUETTE ONLY (the class-donor path, see CLASS_DONOR_MAP): the rim colour comparison and
+    its MIN_GATE_PIXELS requirement are skipped and _alpha_close is applied on the aligned overlap window instead of
+    only on equal crop sizes; the ranking key drops the colour term."""
     ta, zd, tbody = al.alpha, al.zd, al.body
     th, tw = ta.shape
     dh, dw = a.alpha.shape
@@ -697,12 +749,21 @@ def _score_donor(a: "BankMatch", tr: np.ndarray, al: "_TileAlign", tring: np.nda
     if max(int((outside & ~zd).sum()), int(vis_d.sum()) - int(keep.sum())) > ALIGN_EXTRA_FRAC * max(int(vis_t.sum()), 1):
         rej["shape"] += 1                                    # the crop leaves too much of one side uncovered
         return None
-    if (dh, dw) == (th, tw):                                 # same crop: the alpha test of before still applies
+    if (dh, dw) == (th, tw) or not colour_gate:              # same crop, or the class-donor path: the alpha test of before
         T = (slice(y0, y1), slice(x0, x1))
         D = (slice(y0 - oy, y1 - oy), slice(x0 - ox, x1 - ox))
         if not _alpha_close(a.alpha[D], ta[T], skip=zd[T]):
             rej["alpha"] += 1
             return None
+    if not colour_gate:                                      # silhouette only: rank by coverage, then by the alpha difference
+        vis_both = (ta[T] > TILE_ALPHA_LEVEL) | (a.alpha[D] > TILE_ALPHA_LEVEL)
+        amad = float(np.abs(a.alpha[D].astype(np.int16) - ta[T].astype(np.int16))[vis_both].mean()) if vis_both.any() else 0.0
+        n_cmp = int(vis_both.sum())
+        rej["px_min"] = n_cmp if rej["px_min"] is None else min(rej["px_min"], n_cmp)
+        rej["amad_last"] = amad
+        key = (-fit, round(amad, 2), 0 if (dh, dw) == (th, tw) else 1)   # no colour term at all
+        m = BankMatch(a.entry_id, a.rgb, a.known, a.shared, float(fit), n_cmp, True, a.alpha)
+        return key, m, (ox, oy)
     ry, rx = np.nonzero(tring)
     dy, dx = ry - oy, rx - ox
     sel = np.zeros(len(dy), dtype=bool)
@@ -784,9 +845,56 @@ def _pick_assigned(assigned: "BankMatch | None", rgb: np.ndarray, alpha: np.ndar
     return None if best is None else (best[1], best[2])
 
 
+_CLASS_DONOR_GEOM: dict[str, tuple[np.ndarray, np.ndarray, Rect]] = {}
+
+
+def _class_donor_geom(alpha: np.ndarray, eid: str) -> tuple[np.ndarray, np.ndarray, Rect]:
+    """(core, rim ring, body bbox) of one class donor, cached (the same donor is aligned against every cell of its class)."""
+    hit = _CLASS_DONOR_GEOM.get(eid)
+    if hit is None:
+        core = _core_of(alpha)
+        body = _body_bbox(core)
+        dcore = _body_only(core, body)
+        hit = _CLASS_DONOR_GEOM[eid] = (dcore, _rim_ring(dcore), body)
+    return hit
+
+
+def _pick_class_donor(donor: "BankMatch", rgb: np.ndarray, alpha: np.ndarray, zone: np.ndarray, t: Rect,
+                      stats: dict | None = None):
+    """The ONE approved donor of the cell's class against tile ``t``: only the alignment (dx, dy within the body-anchor
+    window) and the silhouette are checked - no colour gate, no alternatives, no ranking. Returns (BankMatch, (dx, dy))
+    or None; ``stats`` receives the rejection reason (miss reason class_donor_misaligned in frame_donor_fill)."""
+    if donor is None or donor.alpha is None:
+        if stats is not None:
+            stats["sibling_class_donor_rejected"] = "no_entry"
+        return None
+    ta, tr = _crop(alpha, t), _crop(rgb, t)
+    tcore_full = _core_of(ta)
+    tbody = _body_bbox(tcore_full)
+    tcore = _body_only(tcore_full, tbody)
+    zd = cv2.dilate(_crop(zone, t).astype(np.uint8), np.ones((2 * BANK_ZONE_DILATE_PX + 1,) * 2, np.uint8)) > 0
+    al = _TileAlign(ta, zd, tcore, tbody)
+    dcore, drum, dbody = _class_donor_geom(donor.alpha, donor.entry_id)
+    geom = lambda eid: (dcore, drum, dbody)                 # noqa: E731 - the donor is the only candidate
+    rej = _rej()
+    r = _score_donor(donor, tr, al, _rim_ring(tcore), geom, rej, colour_gate=False)
+    if stats is not None:
+        stats["sibling_class_donor"] = donor.entry_id
+        stats["sibling_entry_id"] = f"tile {ta.shape[1]}x{ta.shape[0]}; donor {donor.alpha.shape[1]}x{donor.alpha.shape[0]}"
+        if r is None:
+            stats["sibling_class_donor_rejected"] = ("body" if rej["body"] else
+                                                     ("alpha" if rej["alpha"] else "shape"))
+        else:
+            stats["sibling_class_donor_fit"] = round(r[1].agree, 4)          # share of the donor core the cell covers
+            stats["sibling_class_donor_amad"] = round(float(rej.get("amad_last") or 0.0), 2)
+            stats["sibling_class_donor_shift"] = f"{r[2][0]},{r[2][1]}"
+    return None if r is None else (r[1], r[2])
+
+
 def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray, zone_mask: np.ndarray | None,
                      tiles: list[Rect] | None, bank: "SiblingBank", source_image: str = "",
-                     region: int = 0, assigned: "BankMatch | None" = None) -> SiblingResult | SiblingMiss:
+                     region: int = 0, assigned: "BankMatch | None" = None,
+                     own_extent: np.ndarray | None = None) -> SiblingResult | SiblingMiss:
     """Stamp a frame a person approved (SiblingBank.approve) onto ``region_mask``.
 
     ``assigned``: the approved frames the donor ranker's group gave to this cell (SiblingBank.assigned_entry). The donor
@@ -794,8 +902,11 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     whose group has no usable frame falls back to any approved frame in the bank (SiblingBank.match_aligned).
 
     The donor is a complete clean cell, so it also covers cells whose text sits somewhere else. A frame
-    qualifies only if shape and colours match (same gate as the sibling bank); a region on several tiles is
-    split per tile and every part needs its own donor (parts below MAX_SKIP_PART_FRAC may stay as they are)."""
+    ``own_extent`` (optional, used with the class donor map): the whole area of this region, not only its stage-1 box
+    mask. For a cell that gets a class donor, every pixel of ``own_extent`` inside a tile but outside the donor
+    footprint gets alpha 0 (CLEAR_CELL_OUTSIDE_DONOR), so the purple label text and the drop shadow of the cell are
+    gone instead of surviving next to the donor. Without ``own_extent`` the behaviour of before is unchanged.
+    ``SiblingResult.cleared`` lists the pixels this removed (stage2 writes them, otherwise the change is invisible)."""
     region_mask = np.asarray(region_mask, dtype=bool)
     if not region_mask.any():
         return SiblingMiss("empty_mask")
@@ -814,10 +925,28 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     off = 1.0 - float(taken.sum()) / total
     if not parts or off > MAX_OFF_TILE_FRAC:
         return SiblingMiss("no_tile", {"sibling_off_tile_frac": round(off, 4), "sibling_tiles_in_image": len(tiles)})
+    cls = class_of_cell(source_image, region)                   # class donor map on and this cell listed in it?
+    class_donors: list[BankMatch] = []
+    if cls is not None:
+        for eid in class_donor_ids(cls):
+            match = bank.entry_match(eid)
+            if match is not None:
+                class_donors.append(match)
+        if not class_donors:                                     # the class has no approved donor: omit the cell, stamp nothing
+            return SiblingMiss("no_class_donor", {"sibling_class": cls, "sibling_class_donor": "none",
+                                                  "sibling_region_px": int(total), "sibling_tiles_in_image": len(tiles)})
     out_rgb = rgb.copy()
     out_alpha = alpha.copy()
     guessed = 0
     stamped = np.zeros_like(region_mask)
+    cleared = np.zeros_like(region_mask)          # cell pixels changed outside the stage-1 box mask (see CLEAR_CELL_OUTSIDE_DONOR)
+    painted = 0                                    # of those: the pixels the donor actually covers
+    covered = np.zeros_like(region_mask)           # pixels the donor footprint reaches (any part)
+    in_tile = np.zeros_like(region_mask)           # the area of this cell's own tiles: the only area that is cleared
+    # own_extent = this region's own area (stage2 passes plan.territory == k). The stage-1 box mask does not cover the
+    # label text and the glow of the cell, so a class donor would leave the ORIGINAL label there; own is exactly the
+    # part of the cell that the box mask misses.
+    own = None if own_extent is None else (np.asarray(own_extent, dtype=bool) & ~region_mask)
     ids: list[str] = []
     agrees: list[float] = []
     skipped = 0
@@ -829,7 +958,18 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         entry = None
         shift = (0, 0)
         diag: dict = {}
-        picked = _pick_assigned(assigned, rgb, alpha, zone, t, diag)     # the cell's group/family donors, aligned if needed
+        if cls is not None:                                     # only the class donors, nothing else (no fallback, no alternatives)
+            picked = None
+            for cand in class_donors:
+                picked = _pick_class_donor(cand, rgb, alpha, zone, t, diag)
+                if picked is not None:
+                    break
+            if picked is None:
+                return SiblingMiss("class_donor_misaligned", {"sibling_class": cls, "sibling_region_px": int(total),
+                                                              "sibling_class_donors_tried": ",".join(d.entry_id for d in class_donors),
+                                                              **diag})
+        else:
+            picked = _pick_assigned(assigned, rgb, alpha, zone, t, diag)     # the cell's group/family donors, aligned if needed
         if picked is not None:
             entry, shift = picked
             used_assigned = True
@@ -877,14 +1017,20 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         cont_ok = np.zeros((th_, tw_), bool)                   # pixels whose colour came from continuing the edge
         cont_rgb = np.zeros((th_, tw_, 3), np.uint8)
         cont_a = np.zeros((th_, tw_), np.uint8)
+        # The donor rectangle mapped into this tile (tile coordinates) with its known/unknown split, computed for EVERY
+        # part: the hole estimates below need it, and CLEAR_CELL_OUTSIDE_DONOR needs the whole donor footprint, not only
+        # the pixels of ``sub`` (the stage-1 box mask misses the label area of the cell).
+        yy, xx = np.mgrid[0:th_, 0:tw_]
+        ddy, ddx = yy - shift[1], xx - shift[0]
+        ins = (ddy >= 0) & (ddy < dh) & (ddx >= 0) & (ddx < dw)
+        base = np.zeros((th_, tw_, 3), np.uint8)
+        src = np.zeros((th_, tw_), bool)
+        src[ins] = entry.known[ddy[ins], ddx[ins]]
+        base[ins] = entry.rgb[ddy[ins], ddx[ins]]
+        da = np.zeros((th_, tw_), np.uint8)                        # the donor's own alpha at every footprint pixel
+        if entry.alpha is not None:
+            da[ins] = entry.alpha[ddy[ins], ddx[ins]]
         if n_guess:                                            # estimate the unknown rim from known donor pixels around it
-            yy, xx = np.mgrid[0:th_, 0:tw_]
-            ddy, ddx = yy - shift[1], xx - shift[0]
-            ins = (ddy >= 0) & (ddy < dh) & (ddx >= 0) & (ddx < dw)
-            base = np.zeros((th_, tw_, 3), np.uint8)
-            src = np.zeros((th_, tw_), bool)
-            src[ins] = entry.known[ddy[ins], ddx[ins]]
-            base[ins] = entry.rgb[ddy[ins], ddx[ins]]
             holes_t = np.zeros((th_, tw_), bool)
             holes_t[ty[unk], tx[unk]] = True
             dist_hole = cv2.distanceTransform((~holes_t).astype(np.uint8), cv2.DIST_L2, 3)
@@ -988,9 +1134,38 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                 ay, ax = ys[above], xs[above]
                 okb = den_bg[ay, ax] > 0.02
                 out_rgb[ay[okb], ax[okb]] = np.clip(np.rint(est_bg[ay[okb], ax[okb]]), 0, 255).astype(np.uint8)
+        if own is not None and cls is not None and CLEAR_CELL_OUTSIDE_DONOR:   # class donor path only: the donor replaces the cell
+            sl = (slice(t[1], t[3] + 1), slice(t[0], t[2] + 1))
+            own_l = own[sl]                                    # this cell's own area inside this tile (box-mask pixels excluded)
+            paint = own_l & ins & ~sub[sl]                     # own pixels the donor covers but the box mask missed
+            rest = own_l & ~ins                                # own pixels outside the donor footprint
+            if paint.any():
+                if (~src).any():                               # the donor's own unknown rows (its top edge, which the label
+                    est, den = _smooth_estimate(base, src, HOLE_SIGMAS[-1])   # covered in every bank member): estimate them
+                    dn = np.where(src[..., None], base, np.clip(np.rint(est), 0, 255).astype(np.uint8))
+                    okm = src | (den > 0.02)                   # as the hole path above does
+                else:
+                    dn, okm = base, np.ones_like(src)
+                keep = paint & okm
+                out_rgb[sl][keep] = dn[keep]
+                out_alpha[sl][keep] = da[keep]                 # the donor's own alpha decides: label glow becomes 0
+                drop = paint & ~okm                            # donor pixel without nearby support: do not invent a colour
+                out_alpha[sl][drop] = 0
+                cleared[sl] |= paint
+                painted += int(paint.sum())
+            if rest.any():
+                out_alpha[sl][rest] = 0
+                cleared[sl] |= rest
+            covered[sl] |= ins
+            in_tile[sl] = True
         stamped |= sub
         ids.append(entry.entry_id)
         agrees.append(entry.agree)
+    if own is not None and cls is not None and CLEAR_CELL_OUTSIDE_DONOR:      # everything of this cell that no donor part
+        rest_all = own & ~covered & ~cleared                                   # covers: its label, its glow, its shadow -
+        if rest_all.any():                                                     # also the area outside every tile rect
+            out_alpha[rest_all] = 0
+            cleared[rest_all] = True
     if not stamped.any():
         return first_miss or SiblingMiss("no_frame_donor")
     if skipped > MAX_SKIP_PART_FRAC * total:                  # a big part found no donor: refuse, never half clean
@@ -1001,7 +1176,10 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
             "sibling_donor_shift": ";".join(shifted), "sibling_side_out_px": side_px}
     meta["sibling_guessed_px"] = guessed
     meta["sibling_hole_frac"] = round(guessed / max(total, 1), 4)
-    return SiblingResult(out_rgb, out_alpha, stamped, np.zeros_like(region_mask), meta)
+    meta["sibling_cleared_px"] = int(cleared.sum()) - painted   # alpha 0 outside the donor footprint
+    meta["sibling_cell_painted_px"] = painted                   # donor RGB+alpha laid over cell pixels the box mask missed
+    return SiblingResult(out_rgb, out_alpha, stamped, np.zeros_like(region_mask), meta,
+                         cleared=cleared if cleared.any() else None)
 
 
 # ----------------------------------------------------------------------------- bank across images
@@ -1235,6 +1413,19 @@ class SiblingBank:
             with self._lock:
                 self._seen[best.entry_id] = self._seen.get(best.entry_id, 0) + 1
         return best
+
+    def entry_match(self, eid: str | None) -> "BankMatch | None":
+        """One bank entry by id as a BankMatch (the class donor lookup), or None when the id is unknown or not approved."""
+        if not eid:
+            return None
+        meta = self._entries.get(eid)
+        if meta is None or not meta.get("approved"):
+            return None
+        cache = self.__dict__.setdefault("_assigned_cache", {})
+        if eid not in cache:
+            patch, known, shared = self._load(eid)
+            cache[eid] = BankMatch(eid, patch[..., :3], known, shared, 1.0, int(known.sum()), True, patch[..., 3], None)
+        return cache[eid]
 
     def entry_geom(self, eid: str) -> tuple[np.ndarray, np.ndarray, Rect]:
         """(frame-body core, its outline ring, body bbox) of a bank entry: the geometry of the ASSET, independent of the
