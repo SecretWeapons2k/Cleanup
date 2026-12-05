@@ -167,6 +167,15 @@ def find_tiles(alpha: np.ndarray) -> list[Rect]:
     return _tile_rects(cut)
 
 
+def _bbox_str(mask: np.ndarray) -> str:
+    """'x1,y1,x2,y2' around the pixels of a bool mask, '' when it is empty. Measurement aid: stage2 records it per
+    stamped cell, so a census can tell whether a leftover pixel lies inside the cell's own area or outside it."""
+    ys, xs = np.nonzero(np.asarray(mask, dtype=bool))
+    if not ys.size:
+        return ""
+    return f"{int(xs.min())},{int(ys.min())},{int(xs.max())},{int(ys.max())}"
+
+
 def _size(r: Rect) -> tuple[int, int]:
     return r[2] - r[0] + 1, r[3] - r[1] + 1
 
@@ -954,6 +963,12 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     first_miss: SiblingMiss | None = None
     used_assigned = False
     shifted: list[str] = []
+    # AGENT6 measurement only (no behaviour change): the four rects that decide what a stamped cell touches - the tile
+    # component, the donor footprint inside it, the stage-1 box mask part, and the cell's own area (its territory).
+    tile_rects: list[str] = []
+    footprint_rects: list[str] = []
+    box_rects: list[str] = []
+    own_bbox = _bbox_str(own_extent) if own_extent is not None else ""
     for t, sub in parts:
         entry = None
         shift = (0, 0)
@@ -1159,6 +1174,11 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
             covered[sl] |= ins
             in_tile[sl] = True
         stamped |= sub
+        fy, fx = np.nonzero(ins)
+        tile_rects.append(f"{t[0]},{t[1]},{t[2]},{t[3]}")
+        footprint_rects.append("none" if not fy.size else
+                               f"{t[0] + int(fx.min())},{t[1] + int(fy.min())},{t[0] + int(fx.max())},{t[1] + int(fy.max())}")
+        box_rects.append(f"{int(xs.min())},{int(ys.min())},{int(xs.max())},{int(ys.max())}")
         ids.append(entry.entry_id)
         agrees.append(entry.agree)
     if own is not None and cls is not None and CLEAR_CELL_OUTSIDE_DONOR:      # everything of this cell that no donor part
@@ -1174,6 +1194,10 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
             "sibling_donor_agree": round(float(min(agrees)), 4), "sibling_bank_frac": round(float(stamped.sum()) / total, 4),
             "sibling_hole_frac": 0.0, "sibling_donor_assigned": int(used_assigned),
             "sibling_donor_shift": ";".join(shifted), "sibling_side_out_px": side_px}
+    meta["sibling_tile_rects"] = ";".join(tile_rects)
+    meta["sibling_donor_footprint_rects"] = ";".join(footprint_rects)
+    meta["sibling_box_rects"] = ";".join(box_rects)
+    meta["sibling_territory_bbox"] = own_bbox
     meta["sibling_guessed_px"] = guessed
     meta["sibling_hole_frac"] = round(guessed / max(total, 1), 4)
     meta["sibling_cleared_px"] = int(cleared.sum()) - painted   # alpha 0 outside the donor footprint

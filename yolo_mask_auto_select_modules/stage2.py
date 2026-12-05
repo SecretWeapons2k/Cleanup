@@ -127,6 +127,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "class (see siblings.CLASS_DONOR_MAP). Cells of a class without a donor, and cells whose class "
                         "donor does not align, are left untouched (misses no_class_donor / class_donor_misaligned). "
                         "Without this flag the group/family behaviour of before is used.")
+    p.add_argument("--write-full", action="store_true",
+                   help="Also write the REAL in-memory result of every method as a full-size RGBA image "
+                        "<output>/full/<stem>__<METHOD>.png (f_rgb/f_alpha after remove_small_alpha_islands and "
+                        "enforce_protection). Default off: before only the per-region crops were written.")
     return p.parse_args(argv)
 
 
@@ -226,6 +230,7 @@ def process_image(
     masks: dict[str, np.ndarray], groups: dict[str, str], staged: dict[str, Any], raw: Path,
     out_dir: Path, stage1_run: Path, use_fill_repair: bool, bank: DonorBank | None = None,
     donor_near: bool = False, sibling_bank: SiblingBank | None = None, body_mask: np.ndarray | None = None,
+    write_full: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     original_rgb, original_alpha = rgb_array(source_path)
     height, width = original_rgb.shape[:2]
@@ -385,6 +390,12 @@ def process_image(
         enforce_protection(f_rgb, f_alpha, original_rgb, original_alpha, protected)
         results[method] = (f_rgb, f_alpha)
 
+    if write_full:                       # the whole image as it really is in memory (RGBA), not a crop of one region
+        full_dir = out_dir / "full"
+        for method, (frgb, falpha) in results.items():
+            Image.fromarray(np.ascontiguousarray(np.dstack((frgb, falpha)).astype(np.uint8)),
+                            mode="RGBA").save(full_dir / f"{stem}__{method}.png")
+
     reg_dir = out_dir / "debug_candidates" / "regions"
     index: dict[str, Any] = {"image": name, "regions": []}
     rows: list[dict[str, Any]] = []
@@ -497,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
         print("DRY RUN: paths checked; nothing written.")
         return 0
     (output_dir / "debug_candidates" / "regions").mkdir(parents=True, exist_ok=True)
+    if args.write_full:
+        (output_dir / "full").mkdir(parents=True, exist_ok=True)
 
     all_rows: list[dict[str, Any]] = []
     box_like_skipped = 0
@@ -593,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
                     selected=pr["sel"], masks=pr["masks"], groups=pr["groups"], staged=pr["staged"], raw=raw,
                     out_dir=output_dir, stage1_run=stage1_run, use_fill_repair=use_fill_repair, bank=bank,
                     donor_near=args.donor_near, sibling_bank=sibling_bank, body_mask=pr.get("body"),
+                    write_full=args.write_full,
                 )
 
             with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
