@@ -112,12 +112,29 @@ class SiblingResult:
     holes: np.ndarray                      # bool HxW: pixels filled by Telea
     meta: dict = field(default_factory=dict)
     cleared: np.ndarray | None = None      # bool HxW: cell pixels changed outside the stage-1 box mask by the class donor (donor painted / alpha 0)
+    parts: list = field(default_factory=list)   # list[StampRecord]: what this fill stamped per tile part (stage2 WRITE_BY_FOOTPRINT)
 
 
 @dataclass
 class SiblingMiss:
     reason: str
     meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class StampRecord:
+    """One stamped part of :func:`frame_donor_fill`, so the caller can write the result by FOOTPRINT + tile component
+    instead of by region mask (stage2 ``WRITE_BY_FOOTPRINT``).
+
+    ``comp`` is the original asset of this cell: the connected area of ``alpha > TILE_ALPHA_LEVEL`` inside the tile rect
+    whose own bounding box is the whole tile rect. ``donor_rgba`` is the donor patch exactly as it is stamped today
+    (verified colours, EDGE_CONTINUE / hole estimates, the donor's own alpha), clipped to the footprint rect."""
+    tile: Rect                             # inclusive x0,y0,x1,y1 of the tile this part was measured on
+    foot: Rect | None                      # inclusive rect of the donor footprint (None: donor covers nothing here)
+    entry_id: str
+    region: int
+    donor_rgba: np.ndarray | None          # (fh,fw,4) uint8, footprint size, the patch as stamped
+    comp: np.ndarray                       # bool (tile height, tile width): the tile's original-alpha component
 
 
 # ----------------------------------------------------------------------------- tiles
@@ -165,6 +182,48 @@ def find_tiles(alpha: np.ndarray) -> list[Rect]:
                 cut[y:y + h, x + a:x + b + 1] &= (~sub[:, a:b + 1]).astype(np.uint8)
             a = b + 1
     return _tile_rects(cut)
+
+
+def tile_component(alpha: np.ndarray, t: Rect) -> np.ndarray:
+    """The connected original asset of one tile: inside the tile rect the component of ``alpha > TILE_ALPHA_LEVEL``
+    whose own bounding box IS the whole tile rect (8-connectivity, at least ``TILE_MIN_PX`` pixels; measured: in every
+    frame image this one component holds the frame, its glow, its label and its text). If nothing spans the rect the
+    largest area is used. Independent helper for stage2's WRITE_BY_FOOTPRINT: find_tiles and its tile list are untouched."""
+    y0, y1, x0, x1 = t[1], t[3] + 1, t[0], t[2] + 1
+    sub = (np.asarray(alpha)[y0:y1, x0:x1] > TILE_ALPHA_LEVEL).astype(np.uint8)
+    n, lab, st, _c = cv2.connectedComponentsWithStats(sub, connectivity=8)
+    h, w = sub.shape
+    best, best_px = 0, -1
+    for i in range(1, n):
+        if st[i, 4] < TILE_MIN_PX:
+            continue
+        if (st[i, 0] == 0 and st[i, 1] == 0 and st[i, 0] + st[i, 2] - 1 == w - 1
+                and st[i, 1] + st[i, 3] - 1 == h - 1 and st[i, 4] > best_px):
+            best, best_px = i, st[i, 4]
+    if best == 0:                                  # rect from a neck cut: fall back to the largest area
+        for i in range(1, n):
+            if st[i, 4] > best_px:
+                best, best_px = i, st[i, 4]
+    return (lab == best) if best else np.zeros(sub.shape, dtype=bool)
+
+
+def _stamped_patch(base: np.ndarray, src: np.ndarray, da: np.ndarray, cont_ok: np.ndarray, cont_a: np.ndarray,
+                   holes_t: np.ndarray | None, fill: np.ndarray | None, ty: np.ndarray, tx: np.ndarray,
+                   unk: np.ndarray) -> np.ndarray:
+    """The donor patch as frame_donor_fill writes it, at EVERY footprint pixel (not only at the pixels of the stage-1
+    box mask): verified donor colours, unknown donor pixels by the same widest-scale estimate the CLEAR path uses,
+    the part's own hole pixels by what was really written (EDGE_CONTINUE first), plus the donor's own alpha."""
+    if (~src).any():
+        est, _den = _smooth_estimate(base, src, HOLE_SIGMAS[-1])
+        rgb = np.where(src[..., None], base, np.clip(np.rint(est), 0, 255).astype(np.uint8))
+    else:
+        rgb = base.copy()
+    if holes_t is not None and fill is not None and holes_t.any():
+        rgb[holes_t] = np.clip(np.rint(fill[ty[unk], tx[unk]]), 0, 255).astype(np.uint8)
+    a = da.copy()
+    if cont_ok.any():
+        a[cont_ok] = cont_a[cont_ok]
+    return np.dstack((rgb, a))
 
 
 def _bbox_str(mask: np.ndarray) -> str:
@@ -969,6 +1028,7 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     footprint_rects: list[str] = []
     box_rects: list[str] = []
     own_bbox = _bbox_str(own_extent) if own_extent is not None else ""
+    records: list[StampRecord] = []              # one record per stamped part (SiblingResult.parts)
     for t, sub in parts:
         entry = None
         shift = (0, 0)
@@ -1181,6 +1241,15 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         box_rects.append(f"{int(xs.min())},{int(ys.min())},{int(xs.max())},{int(ys.max())}")
         ids.append(entry.entry_id)
         agrees.append(entry.agree)
+        comp = tile_component(alpha, t)                              # the cell's own original asset in this tile
+        patch = _stamped_patch(base, src, da, cont_ok, cont_a, holes_t if n_guess else None,
+                               fill if n_guess else None, ty, tx, unk)
+        if fy.size:
+            fy0, fy1, fx0, fx1 = int(fy.min()), int(fy.max()), int(fx.min()), int(fx.max())
+            records.append(StampRecord(t, (t[0] + fx0, t[1] + fy0, t[0] + fx1, t[1] + fy1), entry.entry_id, region,
+                                       patch[fy0:fy1 + 1, fx0:fx1 + 1], comp))
+        else:
+            records.append(StampRecord(t, None, entry.entry_id, region, None, comp))
     if own is not None and cls is not None and CLEAR_CELL_OUTSIDE_DONOR:      # everything of this cell that no donor part
         rest_all = own & ~covered & ~cleared                                   # covers: its label, its glow, its shadow -
         if rest_all.any():                                                     # also the area outside every tile rect
@@ -1203,7 +1272,7 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     meta["sibling_cleared_px"] = int(cleared.sum()) - painted   # alpha 0 outside the donor footprint
     meta["sibling_cell_painted_px"] = painted                   # donor RGB+alpha laid over cell pixels the box mask missed
     return SiblingResult(out_rgb, out_alpha, stamped, np.zeros_like(region_mask), meta,
-                         cleared=cleared if cleared.any() else None)
+                         cleared=cleared if cleared.any() else None, parts=records)
 
 
 # ----------------------------------------------------------------------------- bank across images

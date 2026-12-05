@@ -64,6 +64,122 @@ TELEA_RADIUS = 3
 # to the full box when it finds no / too much "ink"). Such a tile carries no new information: skip it.
 BOX_LIKE_COVERAGE = 0.85
 
+# How the FRAME_DONOR result is written into the image. True: only the donor FOOTPRINT (the donor patch replaces what
+# it covers) and, outside the footprint, the TILE COMPONENT of the cell (its connected original alpha -> alpha 0).
+# Region masks (stage-1 box mask, Voronoi territory) then only decide WHICH cells are processed, never which pixels
+# change: a neighbour frame or strip that lies inside a stamped cell's territory keeps its pixels instead of being
+# wiped. False: write by region mask (the behaviour before). See AGENT7 Task 1: 100 % of the cut-off frame strips were
+# pixels of a NEIGHBOUR asset that lay in the stamped cell's territory.
+WRITE_BY_FOOTPRINT = True
+# Check aid: print per image how many pixels of an OWNED area change again through remove_small_alpha_islands and
+# enforce_protection (both stay unchanged, they may still overwrite a written pixel).
+WRITE_BY_FOOTPRINT_CHECK = True
+
+
+def _record_window(rec, h: int, w: int):
+    """(uy0, uy1, ux0, ux1, foot_local) of one StampRecord: the union rect of its tile rect and its donor footprint
+    (clipped to the image) plus the footprint mask inside that rect. Tile rects and footprints are inclusive rects."""
+    rects = [r for r in (rec.tile, rec.foot) if r is not None]
+    ux0, uy0 = max(0, min(r[0] for r in rects)), max(0, min(r[1] for r in rects))
+    ux1, uy1 = min(w, max(r[2] for r in rects) + 1), min(h, max(r[3] for r in rects) + 1)
+    foot = np.zeros((max(0, uy1 - uy0), max(0, ux1 - ux0)), dtype=bool)
+    if rec.foot is not None and uy1 > uy0 and ux1 > ux0:
+        foot[rec.foot[1] - uy0:rec.foot[3] + 1 - uy0, rec.foot[0] - ux0:rec.foot[2] + 1 - ux0] = True
+    return uy0, uy1, ux0, ux1, foot
+
+
+def _dedup_stamp_parts(name: str, records: list) -> tuple[list, int, int]:
+    """De-duplicate the stamped parts by tile rect: two cells must not write the same tile twice. Same tile rect and
+    same donor id -> keep one record; same tile rect and a different donor id -> keep the first and log
+    dup_tile_conflict (counted, never silent)."""
+    first_of: dict[tuple, int] = {}
+    keep: list = []
+    same = conflict = 0
+    for rec in records:
+        j = first_of.get(rec.tile)
+        if j is None:
+            first_of[rec.tile] = len(keep)
+            keep.append(rec)
+        elif rec.entry_id == keep[j].entry_id:
+            same += 1                                    # the same work of two cells: one record is enough
+        else:
+            conflict += 1
+            print(f"[wbf] dup_tile_conflict {name} tile={rec.tile} keep r{keep[j].region} {keep[j].entry_id} "
+                  f"drop r{rec.region} {rec.entry_id}")
+    return keep, same, conflict
+
+
+def _write_by_footprint(original_rgb: np.ndarray, original_alpha: np.ndarray, records: list):
+    """Build the FRAME_DONOR image from the stamped parts only (WRITE_BY_FOOTPRINT).
+
+    Owner map first, over the union of every record's FOOTPRINT rect and its TILE COMPONENT rect:
+      * a pixel claimed by exactly one record's tile component belongs to that record;
+      * a pixel claimed by several records: the one whose component contains it wins (if exactly one), otherwise the
+        record whose footprint centre is nearest (ties: the lower record index).
+    Then, per record: inside its footprint the donor RGBA REPLACES the pixel (RGB and alpha exactly as the donor
+    brings it, also where it is 0); inside its tile component and OUTSIDE its footprint only the alpha becomes 0 (the
+    RGB stays the original one); pixels owned by no record are NOT touched - a neighbour frame or strip keeps its
+    original pixels, even when it lies inside the cell's Voronoi territory. Returns (rgb, alpha, owner) where owner is
+    the record index per pixel (-1: unchanged), used by the island/protection check.
+    """
+    h, w = original_alpha.shape
+    f_rgb, f_alpha = original_rgb.copy(), original_alpha.copy()
+    owner = np.full((h, w), -1, np.int32)
+    best_d = np.full((h, w), np.int64(-1))                  # squared distance to the footprint centre, x4 (integral)
+    comp_cnt = np.zeros((h, w), np.int32)
+    comp_idx = np.full((h, w), -1, np.int32)
+    for i, rec in enumerate(records):
+        uy0, uy1, ux0, ux1, foot = _record_window(rec, h, w)
+        if uy1 <= uy0 or ux1 <= ux0:
+            continue
+        comp = np.zeros((uy1 - uy0, ux1 - ux0), dtype=bool)
+        comp[rec.tile[1] - uy0:rec.tile[3] + 1 - uy0, rec.tile[0] - ux0:rec.tile[2] + 1 - ux0] = rec.comp
+        claim = foot | comp
+        if not claim.any():
+            continue
+        ref = rec.foot if rec.foot is not None else rec.tile
+        cy0, cx0 = ref[1] * 0.5 + ref[3] * 0.5, ref[0] * 0.5 + ref[2] * 0.5
+        yy, xx = np.nonzero(claim)
+        d = np.rint(((xx - cx0) ** 2 + (yy - cy0) ** 2) * 4).astype(np.int64)
+        iy, ix = uy0 + yy, ux0 + xx
+        take = (best_d[iy, ix] < 0) | (d < best_d[iy, ix])  # strict: an earlier record wins a tie
+        owner[iy[take], ix[take]] = i
+        best_d[iy[take], ix[take]] = d[take]
+        jy, jx = uy0 + yy[comp[yy, xx]], ux0 + xx[comp[yy, xx]]
+        if jy.size:
+            comp_cnt[jy, jx] += 1
+            comp_idx[jy, jx] = np.where(comp_cnt[jy, jx] == 1, i, -1)
+    owner = np.where(comp_cnt == 1, comp_idx, owner)        # component wins, else nearest footprint centre
+    for i, rec in enumerate(records):
+        uy0, uy1, ux0, ux1, foot = _record_window(rec, h, w)
+        if uy1 <= uy0 or ux1 <= ux0:
+            continue
+        own = owner[uy0:uy1, ux0:ux1] == i
+        if not own.any():
+            continue
+        comp = np.zeros((uy1 - uy0, ux1 - ux0), dtype=bool)
+        comp[rec.tile[1] - uy0:rec.tile[3] + 1 - uy0, rec.tile[0] - ux0:rec.tile[2] + 1 - ux0] = rec.comp
+        if rec.foot is not None and rec.donor_rgba is not None and (own & foot).any():
+            py, px = np.nonzero(own & foot)
+            patch = rec.donor_rgba[py - (rec.foot[1] - uy0), px - (rec.foot[0] - ux0)]
+            f_rgb[uy0 + py, ux0 + px] = patch[:, :3]
+            f_alpha[uy0 + py, ux0 + px] = patch[:, 3]
+        qy, qx = np.nonzero(own & comp & ~foot)             # the cell's own asset: alpha 0, original RGB kept
+        if qy.size:
+            f_alpha[uy0 + qy, ux0 + qx] = 0
+    return f_rgb, f_alpha, owner
+
+
+def _wbf_changed(stats, alpha: np.ndarray) -> int:
+    """How many pixels of an OWNED area (a stamped footprint or tile component) differ again from the array that the
+    footprint write produced. Used to check that remove_small_alpha_islands / enforce_protection do not undo it."""
+    if stats is None:
+        return 0
+    owner, pre = stats[1], stats[2]
+    owned = owner >= 0
+    return int(np.count_nonzero(alpha[owned] != pre[owned]))
+
+
 MaskFn = Callable[[np.ndarray, np.ndarray, list[dict[str, Any]]], np.ndarray]
 
 # name -> (filler, mask builder). Order = default order in which the sieve would try them.
@@ -246,6 +362,7 @@ def process_image(
 
     for method, mask in masks.items():
         filler = METHODS[method][0]
+        wbf_stats: tuple | None = None            # per method: (name, owner map, alpha before islands, records, dup counts)
         rep = groups.get(method, method)
         if rep != method:                       # identical mask to an earlier LaMa method
             results[method] = results[rep]
@@ -335,6 +452,7 @@ def process_image(
             stamped = np.zeros(mask.shape, dtype=bool)
             zone = plan.core_labels > 0
             tiles = find_tiles(original_alpha)
+            stamp_parts: list = []                # what each stamped cell actually stamped: donor footprint + tile component
             for k in selected:
                 region_m = mask & (plan.territory == k)
                 if not region_m.any():
@@ -347,12 +465,20 @@ def process_image(
                     _log_sibling_miss(out_dir, name, k, res.reason, res.meta, method)
                     continue
                 write_m = region_m if res.cleared is None else (region_m | res.cleared)
-                f_rgb[write_m] = res.rgb[write_m]
-                f_alpha[write_m] = res.alpha[write_m]      # label above the donor: alpha cleared by frame_donor_fill
+                if not WRITE_BY_FOOTPRINT:        # old behaviour: write everything the region mask + clearing covers
+                    f_rgb[write_m] = res.rgb[write_m]
+                    f_alpha[write_m] = res.alpha[write_m]      # label above the donor: alpha cleared by frame_donor_fill
                 stamped |= write_m
                 sibling_meta[(method, k)] = res.meta
+                stamp_parts.extend(res.parts)
             masks[method] = stamped                          # only regions that really got a donor keep a tile
             integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
+            if WRITE_BY_FOOTPRINT:
+                # Nothing but a stamped footprint and the stamped cell's own tile component may change a pixel: the
+                # region mask and the Voronoi territory only decided which cells were processed (see AGENT7 Task 1).
+                parts, dup_same, dup_conflict = _dedup_stamp_parts(name, stamp_parts)
+                f_rgb, f_alpha, owner = _write_by_footprint(original_rgb, original_alpha, parts)
+                wbf_stats = (name, owner, f_alpha.copy(), len(parts), dup_same, dup_conflict)
         elif filler in ("sibling", "sibling_v1"):
             f_rgb, f_alpha = original_rgb.copy(), original_alpha.copy()
             stamped = np.zeros(mask.shape, dtype=bool)
@@ -387,7 +513,14 @@ def process_image(
             f_alpha[mask] = t_alpha[mask]
             integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
         f_rgb, f_alpha, _ = remove_small_alpha_islands(f_rgb, f_alpha, original_alpha, protected=protected)
+        wbf_islands = _wbf_changed(wbf_stats, f_alpha) if (WRITE_BY_FOOTPRINT and wbf_stats is not None) else 0
         enforce_protection(f_rgb, f_alpha, original_rgb, original_alpha, protected)
+        if WRITE_BY_FOOTPRINT and wbf_stats is not None and WRITE_BY_FOOTPRINT_CHECK:
+            wbf_prot = _wbf_changed(wbf_stats, f_alpha)
+            owned = wbf_stats[1] >= 0
+            print(f"[wbf] {name} records={wbf_stats[3]} dup_same={wbf_stats[4]} dup_tile_conflict={wbf_stats[5]} "
+                  f"owned_px={int(owned.sum())} islands_changed={wbf_islands} protection_changed={wbf_prot} "
+                  f"changed_vs_orig={int(np.count_nonzero(f_alpha[owned] != original_alpha[owned]))}")
         results[method] = (f_rgb, f_alpha)
 
     if write_full:                       # the whole image as it really is in memory (RGBA), not a crop of one region
