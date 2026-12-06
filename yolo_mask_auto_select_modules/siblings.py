@@ -63,6 +63,7 @@ from PIL import Image
 
 import cv2
 import numpy as np
+from scipy.ndimage import binary_dilation, binary_erosion, median_filter
 
 Rect = tuple[int, int, int, int]            # x1, y1, x2, y2 inclusive
 
@@ -96,8 +97,21 @@ ASSIGNED_RIM_MEDIAN_MAX = 8.0    # safety net: a group's donor is dropped if its
 ASSIGNED_ALPHA_MEAN_MAX = 3.0    # ... and the mean alpha difference (soft edges are smoothed a little differently between sheets)
 MAX_OFF_TILE_FRAC = 0.10     # region pixels on no tile (transparent area) tolerated before the region is refused
 MAX_SKIP_PART_FRAC = 0.03    # a failing part this small (share of the region) is left as it is instead of refusing the region
+PER_PART_CLASS_GATE = True   # AGENT8: a class donor is tested per part - a part it does not fit is left as it is and only the share rule above refuses the cell. False = old behaviour (the first failing part refuses the whole cell, bit-exact)
 MIN_INK_PX = 20              # a part with less ink than this has nothing to remove: it passes unchanged
 MIN_CHANGED_INK_FRAC = 0.2   # the fill must change this many pixels (MIN_CHANGED_PX) or this share of the part's ink, if that is smaller
+# --- remnants inside an approved donor (AGENT8 Task 1 / Task 4).  Task 1 measured WHERE the leftovers the user sees
+# come from: 83 % of the flagged pixels of a stamped cell are already flagged in the RAW bank entry, 10 % appear only
+# when the patch is assembled, 1 % are created by the write (a8/provenance_per_cell.json) - so the donor itself is
+# repaired before it is stamped.  The metric is the one Task 1.3 chose (a pixel that deviates from the 7x7 median of
+# its neighbourhood, on every RGB channel and on the alpha) used on the donor's BODY only: pixels more than
+# SPECKLE_BAND px away from the alpha edge, because the outline band carries the frame's own glow and is never touched.
+DONOR_SPECKLE_REPAIR = True    # False = the donor patch is stamped exactly as before (bit-exact)
+SPECKLE_T = 12                 # RGB: max-channel deviation from the 7x7 median that counts as a remnant (Task 1.3)
+SPECKLE_ALPHA_T = 24           # alpha: the same measure on the alpha channel
+SPECKLE_MED = 7                # median filter size (px)
+SPECKLE_BAND = 6               # outline band: alpha-edge distance up to this is never repaired
+SPECKLE_DILATE = 2             # a flagged pixel also condemns this many px around it
 BODY_EDGE_MARGIN_PX = 10     # shared ink closer than this to the sprite's edge is frame, not text, even inside a body box
 SAME_TEXT_SHARED_FRAC = 0.6  # of the body ink of the target, more than this share is identical in all cells: same text
 MIN_CHANGED_PX = 40          # (a short line in a big box changes only ~1-2 % of the mask, so the threshold is absolute, not a share of the mask)
@@ -207,9 +221,92 @@ def tile_component(alpha: np.ndarray, t: Rect) -> np.ndarray:
     return (lab == best) if best else np.zeros(sub.shape, dtype=bool)
 
 
-def _stamped_patch(base: np.ndarray, src: np.ndarray, da: np.ndarray, cont_ok: np.ndarray, cont_a: np.ndarray,
-                   holes_t: np.ndarray | None, fill: np.ndarray | None, ty: np.ndarray, tx: np.ndarray,
-                   unk: np.ndarray) -> np.ndarray:
+def _disk(r: int) -> np.ndarray:
+    o = np.arange(-r, r + 1)
+    return (o[:, None] ** 2 + o[None, :] ** 2) <= r * r
+
+
+def _body_of(alpha: np.ndarray, band: int = SPECKLE_BAND) -> np.ndarray:
+    """Body of a donor patch: alpha > 15 shrunk by the outline band (Task 1.3's `body`)."""
+    return binary_erosion(alpha > 15, structure=_disk(band), border_value=0)
+
+
+def _speckle_flag(patch: np.ndarray, body: np.ndarray, t: int = SPECKLE_T) -> np.ndarray:
+    """Colour-independent remnant map (Task 1.3): a body pixel whose RGB (worst channel) or whose alpha deviates from
+    the median of its 7x7 neighbourhood - a dashed line or a stray pixel stands out, a smooth gradient does not."""
+    rgb = patch[..., :3].astype(np.float64)
+    a = patch[..., 3].astype(np.float64)
+    dev = np.abs(rgb - median_filter(rgb, size=(SPECKLE_MED, SPECKLE_MED, 1), mode="nearest")).max(axis=2)
+    deva = np.abs(a - median_filter(a, size=(SPECKLE_MED, SPECKLE_MED), mode="nearest"))
+    return body & ((dev > t) | (deva > SPECKLE_ALPHA_T))
+
+
+def _repair_donor_speckle(patch: np.ndarray, label_mask: np.ndarray | None) -> tuple[np.ndarray, int, int]:
+    """Estimate the remnants out of a donor patch before it is stamped (Task 4).  Flagged pixels are re-estimated from
+    the UNFLAGGED body pixels with the existing hole cascade (_smooth_estimate over HOLE_SIGMAS / HOLE_MIN_SUPPORT),
+    RGB and alpha together - no new fill algorithm, no new threshold.  Pixels the cascade leaves unsupported are
+    tried once more with the unflagged donor silhouette as input; only what is still unsupported becomes transparent
+    and is counted.  Returns (patch, repaired, pixels left without support); if nothing is estimable the donor is
+    stamped as it is.  A class' label corner (label_mask) is flagged as well: it is never part of a donor's content."""
+    body = _body_of(patch[..., 3])
+    flag = _speckle_flag(patch, body)
+    if label_mask is not None:
+        flag = flag | (label_mask & body)
+    if not flag.any():
+        return patch, 0, 0
+    flag = binary_dilation(flag, structure=_disk(SPECKLE_DILATE)) & body
+    vals, out = patch.astype(np.float32), patch.copy()
+    todo = flag.copy()
+    for known in (body, patch[..., 3] > 15):            # unflagged body first; then the whole unflagged donor as INPUT
+        src = known & ~flag                             # (the outline band is only read here, never written)
+        for sigma in HOLE_SIGMAS:
+            est, den = _smooth_estimate(vals, src, sigma)
+            ok = todo & (den >= HOLE_MIN_SUPPORT)
+            if ok.any():
+                out[ok] = np.clip(np.rint(est[ok]), 0, 255).astype(np.uint8)
+                todo &= ~ok
+            if not todo.any():
+                break
+        if not todo.any():
+            break
+    if todo.sum() == flag.sum():                    # nothing estimable: stamp the donor exactly as it is
+        return patch, 0, int(flag.sum())
+    if todo.any():                                  # flagged but no support: transparent, and counted
+        out[todo, 3] = 0
+    return out, int((flag & ~todo).sum()), int(todo.sum())
+
+
+_LABEL_MASK_FILE = Path(__file__).with_name("label_corner_masks.json")   # measured per class in a8/t4_label_masks.py
+_LABEL_MASKS: dict | None = None
+
+
+def _label_corner_mask(cls: str | None, shape: tuple[int, int]) -> np.ndarray | None:
+    """Corner of a tile where THIS class' original cells carry the purple label (measured over the class' cells: the
+    share of cells with hue 270-320 / sat > 0.4 in tile rows 0..45 and x 0..140, share > 0.5, dilated 3 px).  Given
+    only to the classes whose donor has flagged pixels inside it (`use` in that file).  Coordinates are tile
+    coordinates, the same crop _stamped_patch assembles in."""
+    global _LABEL_MASKS
+    if cls is None:
+        return None
+    if _LABEL_MASKS is None:
+        try:
+            _LABEL_MASKS = json.loads(_LABEL_MASK_FILE.read_text(encoding="utf-8")).get("classes", {})
+        except (OSError, ValueError):
+            _LABEL_MASKS = {}                       # no measurement file: no label masks
+    d = _LABEL_MASKS.get(cls)
+    if not d or not d.get("use"):
+        return None
+    m = np.zeros((shape[0], shape[1]), dtype=bool)
+    for x0, y0, x1, y1 in d.get("rects", []):
+        if x0 < 0 or y0 < 0 or x0 >= shape[1] or y0 >= shape[0]:
+            continue
+        m[y0:min(y1 + 1, shape[0]), x0:min(x1 + 1, shape[1])] = True
+    return m if m.any() else None
+
+
+def _stamped_patch_counted(base: np.ndarray, src: np.ndarray, da: np.ndarray, cont_ok: np.ndarray, cont_a: np.ndarray,
+                           holes_t: np.ndarray | None, fill: np.ndarray | None, ty: np.ndarray, tx: np.ndarray,
+                           unk: np.ndarray, label_mask: np.ndarray | None = None) -> tuple[np.ndarray, int, int]:
     """The donor patch as frame_donor_fill writes it, at EVERY footprint pixel (not only at the pixels of the stage-1
     box mask): verified donor colours, unknown donor pixels by the same widest-scale estimate the CLEAR path uses,
     the part's own hole pixels by what was really written (EDGE_CONTINUE first), plus the donor's own alpha."""
@@ -223,7 +320,18 @@ def _stamped_patch(base: np.ndarray, src: np.ndarray, da: np.ndarray, cont_ok: n
     a = da.copy()
     if cont_ok.any():
         a[cont_ok] = cont_a[cont_ok]
-    return np.dstack((rgb, a))
+    patch = np.dstack((rgb, a))
+    rep = ns = 0
+    if DONOR_SPECKLE_REPAIR:                                   # every donor that is stamped is checked (Task 4.1),
+        patch, rep, ns = _repair_donor_speckle(patch, label_mask)   # the label corner is an extra flag (Task 4.3)
+    return patch, rep, ns
+
+
+def _stamped_patch(base: np.ndarray, src: np.ndarray, da: np.ndarray, cont_ok: np.ndarray, cont_a: np.ndarray,
+                   holes_t: np.ndarray | None, fill: np.ndarray | None, ty: np.ndarray, tx: np.ndarray,
+                   unk: np.ndarray, label_mask: np.ndarray | None = None) -> np.ndarray:
+    """The patch alone; the counts are for the caller that reports what was repaired."""
+    return _stamped_patch_counted(base, src, da, cont_ok, cont_a, holes_t, fill, ty, tx, unk, label_mask)[0]
 
 
 def _bbox_str(mask: np.ndarray) -> str:
@@ -1006,6 +1114,8 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     out_rgb = rgb.copy()
     out_alpha = alpha.copy()
     guessed = 0
+    repaired = 0                                    # AGENT8 Task 4: donor pixels re-estimated before they were stamped
+    unsupported = 0                                 # ... of those: pixels that found no support and became transparent
     stamped = np.zeros_like(region_mask)
     cleared = np.zeros_like(region_mask)          # cell pixels changed outside the stage-1 box mask (see CLEAR_CELL_OUTSIDE_DONOR)
     painted = 0                                    # of those: the pixels the donor actually covers
@@ -1019,6 +1129,8 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     agrees: list[float] = []
     skipped = 0
     side_px = 0
+    part_rejected: list[dict] = []        # AGENT8 (PER_PART_CLASS_GATE): the parts the class donor did not fit
+    last_reject_diag: dict = {}
     first_miss: SiblingMiss | None = None
     used_assigned = False
     shifted: list[str] = []
@@ -1040,9 +1152,15 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                 if picked is not None:
                     break
             if picked is None:
-                return SiblingMiss("class_donor_misaligned", {"sibling_class": cls, "sibling_region_px": int(total),
-                                                              "sibling_class_donors_tried": ",".join(d.entry_id for d in class_donors),
-                                                              **diag})
+                if not PER_PART_CLASS_GATE:
+                    return SiblingMiss("class_donor_misaligned", {"sibling_class": cls, "sibling_region_px": int(total),
+                                                                  "sibling_class_donors_tried": ",".join(d.entry_id for d in class_donors),
+                                                                  **diag})
+                skipped += int(sub.sum())                                    # this part keeps its pixels exactly as they are
+                part_rejected.append({"tile": f"{t[0]},{t[1]},{t[2]},{t[3]}", "mask_px": int(sub.sum()),
+                                      "reason": str(diag.get("sibling_class_donor_rejected") or "")})
+                last_reject_diag = dict(diag)
+                continue
         else:
             picked = _pick_assigned(assigned, rgb, alpha, zone, t, diag)     # the cell's group/family donors, aligned if needed
         if picked is not None:
@@ -1242,8 +1360,11 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         ids.append(entry.entry_id)
         agrees.append(entry.agree)
         comp = tile_component(alpha, t)                              # the cell's own original asset in this tile
-        patch = _stamped_patch(base, src, da, cont_ok, cont_a, holes_t if n_guess else None,
-                               fill if n_guess else None, ty, tx, unk)
+        lmask = _label_corner_mask(cls, (th_, tw_))                  # this class' label corner (only its classes with
+        patch, rep_px, no_sup = _stamped_patch_counted(base, src, da, cont_ok, cont_a, holes_t if n_guess else None,
+                                                       fill if n_guess else None, ty, tx, unk, label_mask=lmask)
+        repaired += rep_px                                           # AGENT8 Task 4: donor remnants estimated away
+        unsupported += no_sup
         if fy.size:
             fy0, fy1, fx0, fx1 = int(fy.min()), int(fy.max()), int(fx.min()), int(fx.max())
             records.append(StampRecord(t, (t[0] + fx0, t[1] + fy0, t[0] + fx1, t[1] + fy1), entry.entry_id, region,
@@ -1255,6 +1376,14 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
         if rest_all.any():                                                     # also the area outside every tile rect
             out_alpha[rest_all] = 0
             cleared[rest_all] = True
+    if cls is not None and part_rejected:                     # AGENT8: a class cell with parts the donor did not fit
+        refuse = {"sibling_class": cls, "sibling_region_px": int(total), "sibling_skipped_px": int(skipped),
+                  "sibling_class_donors_tried": ",".join(d.entry_id for d in class_donors),
+                  "sibling_skipped_parts": json.dumps(part_rejected), **last_reject_diag}
+        if not stamped.any():
+            return SiblingMiss("class_donor_misaligned", refuse)
+        if skipped > MAX_SKIP_PART_FRAC * total:              # a big part does not fit: refuse, never half clean
+            return SiblingMiss("class_donor_misaligned", refuse)
     if not stamped.any():
         return first_miss or SiblingMiss("no_frame_donor")
     if skipped > MAX_SKIP_PART_FRAC * total:                  # a big part found no donor: refuse, never half clean
@@ -1271,6 +1400,11 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
     meta["sibling_hole_frac"] = round(guessed / max(total, 1), 4)
     meta["sibling_cleared_px"] = int(cleared.sum()) - painted   # alpha 0 outside the donor footprint
     meta["sibling_cell_painted_px"] = painted                   # donor RGB+alpha laid over cell pixels the box mask missed
+    if repaired or unsupported:                             # AGENT8 Task 4: donor pixels estimated away before the stamp,
+        meta["sibling_repaired_px"] = repaired              # ... and of those: no support nearby -> alpha 0
+        meta["sibling_repair_no_support"] = unsupported
+    if part_rejected:
+        meta["sibling_skipped_parts"] = json.dumps(part_rejected)
     return SiblingResult(out_rgb, out_alpha, stamped, np.zeros_like(region_mask), meta,
                          cleared=cleared if cleared.any() else None, parts=records)
 
