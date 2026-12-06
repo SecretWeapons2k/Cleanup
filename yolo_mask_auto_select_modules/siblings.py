@@ -310,6 +310,10 @@ def _stamped_patch_counted(base: np.ndarray, src: np.ndarray, da: np.ndarray, co
     """The donor patch as frame_donor_fill writes it, at EVERY footprint pixel (not only at the pixels of the stage-1
     box mask): verified donor colours, unknown donor pixels by the same widest-scale estimate the CLEAR path uses,
     the part's own hole pixels by what was really written (EDGE_CONTINUE first), plus the donor's own alpha."""
+    if STAMP_DONOR_AS_IS:                                           # AGENT9 Task 2: the donor exactly as stored.
+        return np.dstack((base.copy(), da.copy())), 0, 0           # base/da are the entry RGB/alpha at every footprint
+        # pixel (siblings.py:1218-1223); everything that would have been estimated or continued stays unwritten, and
+        # the speckle repair is not applied either - it would paint estimated colours into exactly those pixels.
     if (~src).any():
         est, _den = _smooth_estimate(base, src, HOLE_SIGMAS[-1])
         rgb = np.where(src[..., None], base, np.clip(np.rint(est), 0, 255).astype(np.uint8))
@@ -691,6 +695,7 @@ OVERLAY_FULL_TILE = True           # frame donor: the donor's own alpha decides 
 EDGE_CONTINUE = True               # frame donor: an unknown strip of the donor (its top edge was covered by the label) is filled by continuing the edge profile horizontally from the nearest known pixel of the same row, instead of blurring it
 EDGE_CONTINUE_PX = 32              # how far the profile reaches: measured distance to the nearest known pixel in the same donor row - per row 4..11 (the rows that really carry the frame edge) p50 11..18, p90 19..25, max 26..51; rows 0..2 need 33..79 and stay with the smoothing
 EDGE_CONTINUE_TIE_PX = 2           # a known pixel on the left may win over the right one only if it is this much closer
+STAMP_DONOR_AS_IS = True           # AGENT9 Task 2: the stamped patch is the bank entry RGBA EXACTLY as stored - inside the footprint an alpha-0 donor pixel stays alpha 0 (its RGB is irrelevant), no EDGE_CONTINUE alpha copy, no interior estimate, no hole fill, no guessed pixels. Measured (a9/t1_variants_out.txt): this removes 100 % of |A| = the 519,674 result pixels that were opaque although the donor had alpha 0 there (the dashed streaks above the rim and the smears at the left/right edge). False = the old patch, bit-exact (siblings.py.bak_agent9_stampasis). Gates, alignment, MAX_DONOR_GUESS_TILE_FRAC and the write step are untouched: the guess accounting still runs, it only does not paint.
 CLEAR_CELL_OUTSIDE_DONOR = True    # class donor map: the donor REPLACES the cell - every pixel of this region's own area that lies inside the tile but outside the donor footprint (its purple label text and glow, its drop shadow) gets alpha 0 instead of keeping the original pixels. Needs frame_donor_fill(own_extent=...): without it the old behaviour stays, because stage2 writes only the stage-1 box mask and the label pixels of the cell are not in it.
 KEEP_CELL_ALPHA_IN_BODY = False     # frame donor: inside the donor's own body box the cell's alpha wins over the donor's, because the donor has only glow there (measured: 262..324 px per cell of the frame outline become semi-transparent when the donor alpha is pasted, 0 px when the cell alpha is kept; the haze rows are 15..22 = the top edge and its corner arcs)
 ALIGN_EXTRA_FRAC = 0.12      # visible pixels of either side outside the overlap (the crop difference itself) may be this share of the tile
@@ -1273,7 +1278,10 @@ def frame_donor_fill(rgb: np.ndarray, alpha: np.ndarray, region_mask: np.ndarray
                     cont_ok[rr, col] = True
                     cont_rgb[rr, col] = base[sy, col]
                     cont_a[rr, col] = entry.alpha[sy - shift[1], col - shift[0]]
-                base[cont_ok] = cont_rgb[cont_ok]              # the smoothing may build on the continued pixels
+                if not STAMP_DONOR_AS_IS:                     # AGENT9 Task 2: with the donor stamped as is, the continued
+                    base[cont_ok] = cont_rgb[cont_ok]         # colour must NOT replace the donor's own colour - cont_ok,
+                # (line above) cont_a, use_src, fill and every gate stay exactly as they were, so the selection and the
+                # sibling_guessed_px / MAX_DONOR_GUESS_TILE_FRAC accounting are unchanged; only the painting is off.
                 use_src = use_src | cont_ok
             fill = np.zeros((th_, tw_, 3), np.float32)
             fill[cont_ok] = cont_rgb[cont_ok]
