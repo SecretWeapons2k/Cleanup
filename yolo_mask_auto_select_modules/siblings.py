@@ -106,7 +106,7 @@ MIN_CHANGED_INK_FRAC = 0.2   # the fill must change this many pixels (MIN_CHANGE
 # repaired before it is stamped.  The metric is the one Task 1.3 chose (a pixel that deviates from the 7x7 median of
 # its neighbourhood, on every RGB channel and on the alpha) used on the donor's BODY only: pixels more than
 # SPECKLE_BAND px away from the alpha edge, because the outline band carries the frame's own glow and is never touched.
-DONOR_SPECKLE_REPAIR = True    # False = the donor patch is stamped exactly as before (bit-exact)
+DONOR_SPECKLE_REPAIR = False    # False = the donor patch is stamped exactly as before (bit-exact)
 SPECKLE_T = 12                 # RGB: max-channel deviation from the 7x7 median that counts as a remnant (Task 1.3)
 SPECKLE_ALPHA_T = 24           # alpha: the same measure on the alpha channel
 SPECKLE_MED = 7                # median filter size (px)
