@@ -196,12 +196,14 @@ def test_alpha_added_when_source_had_no_alp(tmp_path):
     assert rec["alp"] is not None and rec["alpha_added"] is True
     assert rec["alp_bytes"] == 9
 
+
 def test_no_alp_when_opaque_and_source_had_no_alp(tmp_path):
     rgba = np.zeros((3, 3, 4), np.uint8)
     rgba[:, :, 3] = 255
     rec = EG.export_pair(rgba, str(tmp_path), "na", rgb_under_alpha0="keep",
                          source_rgba=None, source_has_alp=False)
     assert rec["alp"] is None and rec["alpha_added"] is False
+
 
 def test_source_has_alp_inference(tmp_path):
     rgba = np.zeros((2, 2, 4), np.uint8)

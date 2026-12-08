@@ -45,29 +45,38 @@ ALPHA0_RADIUS = 8
 
 
 # ------------------------------------------------------------------ loading
+def _bmp_fields(head: bytes) -> dict:
+    """Parse the shared BMP header fields from the first 34 bytes."""
+    return {
+        "offset": struct.unpack("<I", head[10:14])[0],
+        "hsize": struct.unpack("<I", head[14:18])[0],
+        "width": struct.unpack("<i", head[18:22])[0],
+        "height": struct.unpack("<i", head[22:26])[0],
+        "planes": struct.unpack("<H", head[26:28])[0],
+        "bpp": struct.unpack("<H", head[28:30])[0],
+        "compression": struct.unpack("<I", head[30:34])[0],
+    }
+
+
 def _read_bmp_rgb(path: str) -> np.ndarray:
     """24-bit BI_RGB BMP -> (h, w, 3) uint8 RGB (top-down)."""
     with open(path, "rb") as fh:
         d = fh.read()
     if d[:2] != b"BM":
         raise ValueError("%s is not a BMP" % path)
-    off = struct.unpack("<I", d[10:14])[0]
-    hsize = struct.unpack("<I", d[14:18])[0]
-    w = struct.unpack("<i", d[18:22])[0]
-    h = struct.unpack("<i", d[22:26])[0]
-    planes = struct.unpack("<H", d[26:28])[0]
-    bpp = struct.unpack("<H", d[28:30])[0]
-    comp = struct.unpack("<I", d[30:34])[0]
-    if bpp != 24 or comp != 0:
+    f = _bmp_fields(d[:34])
+    w, h = f["width"], f["height"]
+    if f["bpp"] != 24 or f["compression"] != 0:
         raise ValueError("unsupported BMP (%s bpp=%d comp=%d planes=%d hsize=%d)"
-                         % (path, bpp, comp, planes, hsize))
+                         % (path, f["bpp"], f["compression"], f["planes"], f["hsize"]))
     stride = ((w * 3 + 3) // 4) * 4
-    raw = np.frombuffer(d[off:off + stride * abs(h)], dtype=np.uint8).reshape(abs(h), stride)
-    rgb = raw[:, :w * 3].reshape(abs(h), w, 3)[:, :, ::-1].copy()  # BGR -> RGB
+    raw = np.frombuffer(d[f["offset"]:f["offset"] + stride * abs(h)], dtype=np.uint8)
+    rgb = raw.reshape(abs(h), stride)[:, :w * 3].reshape(abs(h), w, 3)[:, :, ::-1].copy()  # BGR -> RGB
     # BMP spec: positive height => rows stored bottom-up; negative => top-down.
     # (Verified: flipped read of m005_013.bmp matches mit_kanji PNG, max diff 0.
     #  NOTE: the prototype export_game_format.py has this flip BACKWARDS.)
-    return rgb[::-1].copy() if h > 0 else rgb.copy()
+    # rgb is already a fresh array, so the reversed view needs no extra copy.
+    return rgb[::-1] if h > 0 else rgb
 
 
 def load_pair(bmp_path: str, alp_path: str | None = None) -> np.ndarray:
@@ -223,10 +232,9 @@ def _verify_bmp(path: str, w: int, h: int) -> dict:
         head = fh.read(34)
     if head[:2] != b"BM":
         raise ValueError("%s: not a BMP after save" % path)
-    bw = struct.unpack("<i", head[18:22])[0]
-    bh = struct.unpack("<i", head[22:26])[0]
-    bpp = struct.unpack("<H", head[28:30])[0]
-    comp = struct.unpack("<I", head[30:34])[0]
+    f = _bmp_fields(head)
+    bw, bh = f["width"], f["height"]
+    bpp, comp = f["bpp"], f["compression"]
     if bpp != 24 or comp != 0 or bw != w or abs(bh) != h:
         raise ValueError("%s: header check failed bpp=%d comp=%d %dx%d (want 24/0 %dx%d)"
                          % (path, bpp, comp, bw, bh, w, h))
@@ -269,17 +277,13 @@ def export_pair(rgba: np.ndarray, out_dir: str, stem: str,
         source_has_alp = bool(source_rgba is not None and (source_rgba[:, :, 3] < 255).any())
     result_has_transparency = bool((alpha < 255).any())
     alpha_added = False
-    write_alp = True
     if emit_alpha is True:
-        pass
+        write_alp = True
     elif emit_alpha is False:
         write_alp = False
     elif emit_alpha == "auto":
-        if not result_has_transparency and not source_has_alp:
-            write_alp = False
-        elif result_has_transparency and not source_has_alp:
-            write_alp = True
-            alpha_added = True
+        write_alp = result_has_transparency or source_has_alp
+        alpha_added = result_has_transparency and not source_has_alp
     else:
         raise ValueError("emit_alpha must be 'auto', True or False")
 
