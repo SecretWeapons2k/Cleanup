@@ -98,6 +98,27 @@ class CleanTests(unittest.TestCase):
         self.assertTrue(np.array_equal(out_rgb[outside], rgb[outside]))
 
 
+class MirrorContourFlagTests(unittest.TestCase):
+    """ECKTAG_MIRROR_CONTOUR_RGB (default off): only contour RGB inside the change mask may change."""
+
+    def test_flag_default_is_off(self):
+        self.assertFalse(gm.ECKTAG_MIRROR_CONTOUR_RGB)
+
+    def test_flag_on_preserves_alpha_and_change_scope(self):
+        rgb, alpha = _fixture_applicable()
+        base_rgb, base_alpha, mask = gm.clean(rgb, alpha)          # default off
+        orig = gm.ECKTAG_MIRROR_CONTOUR_RGB
+        try:
+            gm.ECKTAG_MIRROR_CONTOUR_RGB = True
+            on_rgb, on_alpha, _ = gm.clean(rgb, alpha)
+        finally:
+            gm.ECKTAG_MIRROR_CONTOUR_RGB = orig
+        self.assertTrue(np.array_equal(base_alpha, on_alpha))      # alpha untouched by the flag
+        self.assertTrue(np.array_equal(base_rgb[~mask], rgb[~mask]))
+        diff = (on_rgb != base_rgb).any(-1)
+        self.assertFalse(diff[~mask].any())                        # diff confined to the change mask
+
+
 class SelectionTests(unittest.TestCase):
     def test_default_methods_exclude_game_method(self):
         args = parse_args(["--stage1-run", "/tmp/irrelevant", "--output", "/tmp/irrelevant"])

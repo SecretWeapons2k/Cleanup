@@ -80,3 +80,26 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
   Rahmen => FD hat Banner-Text bereits entfernt.
 - Anomalie-Test saturiert (100% anomal): Rahmen weicht ebenfalls ab; Kriterium = Geometrie.
 - Fazit: eigenes Banner-Textverfahren hat kaum Resttext zu entfernen; Restfehler = Rahmen.
+
+
+## Nachpruefung 4 (GM_CHECK: Donor e69a / Rot-Zeile, nur Messung)
+- M1: 10/10 e69a-Regionen in Zeile 4 = Rote Zeile (y273-354, red% 57-69); Zeilen 1-3+5 blau/violett.
+- M3: e69a nie in Zeile 5 (Spiegelzeile); 0/144 Footprints ausserhalb Zeile 4.
+- M4: Rot-Zeile-Footprint 22-46% Blau/Violett-Tint (Hue 210-280 = Panel-Hintergrund); FD tilgt auf 0% -> Tint ist Design, Donor tilgt ihn.
+- M2: FD weiter von natuerlicher Zeilenfarbe als Original (behaelt Tint); nur 2/10 nahe Nachbarfarbe.
+- M5: e69a mean|Delta|=26.2 ueber 144 Regionen - hoechste Verschiebung unter haeufigen Donoren (Bank ~12-22).
+- Fazit: e69a korrekter Zeilen-Donor (Rot), tilgt aber Panel-BG-Tint -> Farbverschiebung, kein Residue-Remove.
+
+
+## Ecke-Messung (optional, PANEL_ECKTAG Tag-Zone, nur Messung)
+- Tag-Zone-Kontur im PE-Ergebnis: RGB-Gradient ~1.0-1.7 (glatt); Spiegelquelle/Gegenecke ~10.5 (scharf), Farbe aehnlich (Delta ~3-5).
+- -> RGB-Kontur aus Spiegelseite (wie Alpha) uebernommen wuerde Ecke ~10x schaerfer; Inneres bleibt Modell/Fuellung.
+- Vorschlag (nicht umgesetzt): hinter Flag Default aus; ohne Flag alle 130 bitidentisch zu golden_game1.md5. Overlays C1_corner8x_*_6x/8x.
+
+## Ecktag-Mirror-Kontur (Flag ECKTAG_MIRROR_CONTOUR_RGB, Default aus)
+- Umsetzung: Kontur-Pixels (d<6) nehmen RGB als alpha-gewichtete Mittelung beider Spiegelquellen; ohne Flag 190/190 bitidentisch zu golden_game1.
+- Quelle tag-frei: Violett-Anteil Top 0.447% / Links 0.923% (<1% gesamt); Worst ~5% (Glow-Bleed nahe SY).
+- ringL1 + Band-6-10-Delta unveraendert (Flag nur Kontur); 6 Panels: Sharpness steigt (174->228 etc.), Seam-Step faellt (67->51 etc).
+- Rescore 60: 9 Flips FD->PE, PE-Wins 18->27, gap_min 0.000758->0.000445. Echter --game-Lauf mit Flag ON bestaetigt dieselben 9 Flips.
+- Rekonstruktion vs echter Lauf: PE weicht um ~97 px/Bild ab (gesamt 5803, worst 165). Ursache: ~200 px/Bild (14232/593706 = 2.4 %) liegen im change_mask, aber ausserhalb der Schreibmaske (box_mask & territory: 9052 in Box / 5180 ausserhalb). Der echte Lauf schreibt sie nicht (bleibt Original), die Rekonstruktion dunkelte sie ab — begruendet, nicht 0.
+- golden_game2.md5 aus echtem Lauf neu geschrieben: 60 PE geaendert (Flag), 60 FD geaendert (vorheriger Sibling-Bank-Drift, nicht vom Flag; FD ctrl==flagon 129/130 = deterministisch). Overlays C2_mirror8x_*, C3_flip8x_*.

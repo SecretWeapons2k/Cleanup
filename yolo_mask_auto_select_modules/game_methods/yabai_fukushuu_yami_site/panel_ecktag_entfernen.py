@@ -41,6 +41,11 @@ P = dict(
     blend_d0=6, blend_d1=10, ramp=4,
 )
 
+# Flag (Default AUS): Kontur-RGB (d < d_inner) im Tagbereich vom Spiegel statt
+# Modell+Fill. Spiegelquelle ist tagfrei (Tag nur oben links); Rampen-Gewicht
+# t ueber d => Naht Kontur/Innen unsichtbar. Ohne Flag bit-identisch zum Original.
+ECKTAG_MIRROR_CONTOUR_RGB = os.environ.get("ECKTAG_MIRROR_CONTOUR_RGB", "") == "1"
+
 
 def _panels(alpha8):
     """Komponenten mit Alpha > 0 und Flaeche > min_area (wie im Originalskript)."""
@@ -196,6 +201,22 @@ def _clean_float(rgb, alpha, log=print):
         ramp = np.clip((ZX-xx)/P['ramp'], 0, 1)*np.clip((ZY-yy)/P['ramp'], 0, 1)
         Wt = np.where((xx < ZX) & (yy < ZY), ramp, 1.0); Wt = np.where(txt | (zone & (An != A)), 1.0, Wt)
         Cn = C*(1-Wt[..., None]) + Cn*Wt[..., None]
+        if ECKTAG_MIRROR_CONTOUR_RGB:
+            # Kontur (d < d_inner) im Tagbereich: RGB vom Spiegel (scharf), Inneres
+            # bleibt Modell+Fill. Gewicht t rampet 1->0 ueber d_inner => keine Naht.
+            yv = min(SY, h); xv = min(ZX, w)
+            if yv > 0 and xv > 0:
+                yy = np.arange(yv)[:, None]; xx = np.arange(xv)[None, :]
+                cT = 2*SX - xx; rL = 2*SY - yy
+                okT = cT < w; okL = rL < h
+                srcT = C[yy, np.clip(cT, 0, w-1)]; srcL = C[np.clip(rL, 0, h-1), xx]
+                # Spiegelquellen alpha-gewichtet mitteln (engeres Spiegelalpha = sicherer);kein willkuerlicher Schwarz-Pick
+                wT = np.clip(Atop[:yv, :xv], 0, 255).astype(np.float32) * okT
+                wL = np.clip(Aleft[:yv, :xv], 0, 255).astype(np.float32) * okL
+                Mir = (srcT * wT[..., None] + srcL * wL[..., None]) / np.maximum(wT + wL, 1e-6)[..., None]
+                t = np.clip((P['d_inner'] - d[:yv, :xv]) / P['d_inner'], 0, 1)[..., None]
+                mm = (zone & B)[:yv, :xv] & ((wT + wL) > 0)
+                Cn[:yv, :xv] = np.where(mm[..., None], Cn[:yv, :xv]*(1-t) + Mir*t, Cn[:yv, :xv])
         out_rgb[y:y+h, x:x+w] = np.clip(Cn, 0, 255); out_alpha[y:y+h, x:x+w] = An
         info.append((pi, tx1, round(float(err), 2), sg, int(txt.sum())))
         log(f'Panel {pi:2d}: tag_x1={tx1} sigma={sg} Modellfehler={err:.2f} Textpixel={int(txt.sum())}')
