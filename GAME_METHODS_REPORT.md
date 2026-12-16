@@ -58,3 +58,15 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
   SX=1076/SY=348 aussenhalb => detect() lehnt ab. 6x-Vorschauen bannermiss_*_6x.png.
 - Sanity: 3 Bilder, Box-Abdeckung durch YOLO-Ref 0,97-0,99, box_on_ink 0,38-0,44, Maskensatz plausibel.
 - Dateien: ~/cleanup_compare/GM_CHECK/ (TSV, JSON, contentloss_*_4x.png, bannermiss_*_6x.png, sanity_*_overlay.png).
+
+
+## Nachpruefung 3 (GM_CHECK: Donor-Kontext, Niederlagen, Banner)
+- Donor-Kontext (game_method_wins_context.tsv): 4/60 Bilder haben regionen ohne FD-Donor
+  (alle R4:no_tile, Donor-Anteil 0.94); Pearson(Abstand, Donor-Anteil)=0.29 -> schwach,
+  Donor-Kontext erklaert den Score-Abstand nicht. Davon: 1 PE-Sieg (m003_001), 3 FD-Siege.
+- 5 knappste PE-Niederlagen (niederlage_*_3x6x.png, Panel inneres 3x + Ecke 6x):
+  m005_011 (0.0008), m003_000 (0.004), m004_009 (0.014), m004_012 (0.022), m005_006 (0.023).
+- 60 Banner-Bilder (banner_winner_stats.tsv): Gewinner immer FRAME_DONOR; Score min 0.035 /
+  Median 0.323 / max 0.354; Rest-Tinte im Banner-Median 57% (34-68%), mittl. 9470 px.
+- FD entfernt Banner-Text nicht; Scores mittelmassig => eigenes Banner-Verfahren scheint
+  sinnvoll (detect() lehnt Banner aktuell ab, Spiegelnaht aussen). Beispiele: banner_example_*.
