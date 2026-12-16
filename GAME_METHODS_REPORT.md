@@ -110,3 +110,10 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
 - Ursache ist NICHT die Bank: FD-only ohne --game — bak-Wiederherstellung (temporäre Bank-Kopie): 130/130 bitidentisch zu golden_fix1, aktueller Bank: 130/130, beide Runs diff 0 → Bankwechsel ist FD-output-neutral.
 - Echte Ursache der GAME4_ctrl/flagon-Drift: Lauf ohne --class-donor-map (Rekonstruktion ohne Map reproduziert ctrl 129/130, nomap vs golden = 60); m000_005 = Einmal-Abweichung nur im ctrl-Run (flagon/GAME3/GOLDEN/FIX_1 = golden; nicht flag-bedingt).
 - Kein golden_bank2 nötig — Goldens gelten unter beiden Bank-Zuständen; Bank unangetastet. golden_game1/game2/fix1.md5 nach golden/ kopiert und eingecheckt.
+
+## GAME5 OFF/ON-Check (ECKTAG_MIRROR_CONTOUR_RGB, nur Messung, 2026-12-16)
+- Namensfrage: DONOR (donor.py, stage2.py:203) ≠ FRAME_DONOR (frame_donors.py, :213) — zwei Methoden, keine Umbenennung; GAME5-Läufe ohne --methods FRAME_DONOR → FD-Golden ohne Gegenstück (Laufparameter, nicht Drift).
+- Goldens: golden_game1.md5 (190) = md5+basename über GM_GAME3/full (gm_check.py:127-133); OFF-PE vs golden_game1-PE = 0/60 Abweichung → Flag aus bitidentisch bestätigt.
+- OFF vs ON: PE 60/60 verschieden (erwartet); geänderte px je Bild 8932–12156, ges. 588526; Alpha überall identisch; 0 px außerhalb change_mask (game5_off_on_pe.tsv).
+- Nicht-PE: LaMa-Methoden 85/910 weichen ab (median 1 px) — GPU-Nichtdeterminismus zweier Läufe, nicht das Flag (Flag nur in panel_ecktag_entfernen.py:47/204).
+- verify_golden.sh im Repo-Root (Argument: run-Ordner): GAME5_OFF → 60 identisch / 130 fehlend (erwartet), GM_GAME3 → 190/190.
