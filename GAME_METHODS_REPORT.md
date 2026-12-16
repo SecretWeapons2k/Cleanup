@@ -29,3 +29,16 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
 
 ## Offene Punkte
 - Keine Blocker. Ranker-Nutzung: `uv run python build_ranker.py ~/cleanup_compare/STAGE2_GM_GAME3`.
+
+## Nachpruefung (GM_CHECK)
+- Proxy-Messung (Pipeline hat keine numerischen Scores): unveraendertes Tinte-Pixel
+  (unchanged_ink_px, kleiner=besser) je Region PANEL_ECKTAG vs. FRAME_DONOR aus stage2_features.csv.
+- game_method_wins.tsv: 60 Bilder angeboten; 973/977 vergleichbare Regionen PE-gewonnen, 4 zweiter
+  Platz, mittlerer Abstand 1937.5 Tinte-Pixel. Dateien in ~/cleanup_compare/GM_CHECK/.
+- 5 zufaellige Miss-Bilder (miss_*_orig_alpha.png): alle Grund "Tag-Zeilen leer oder Spiegelnaht
+  aussen"; 4 davon das Top-Banner-Panel (0,0) 1056x71 => detect() wirkt fuer Banner streng.
+- 5 Gewinner m003_015..019 (corner6x): geaenderte Pixel ausserhalb Deklarationsmaske = 0;
+  full/ enthaelt das Ergebnis nach Island-Entfernung + Protection (echtes Endergebnis).
+- Export-Roundtrip (export_game.py, Policy hybrid): RGB-/Alpha-Diff je Bild 0/0. Roher Vergleich
+  gegen res zeigt Diffs nur unter Alpha=0 (Policy schreibt dort die Quelle) — kein Fehler.
+- Golden: survey/golden_game1.md5, 190 Eintraege (130 FRAME_DONOR + 60 PANEL_ECKTAG).
