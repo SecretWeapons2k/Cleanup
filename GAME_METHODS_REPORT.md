@@ -103,3 +103,10 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
 - Rescore 60: 9 Flips FD->PE, PE-Wins 18->27, gap_min 0.000758->0.000445. Echter --game-Lauf mit Flag ON bestaetigt dieselben 9 Flips.
 - Rekonstruktion vs echter Lauf: PE weicht um ~97 px/Bild ab (gesamt 5803, worst 165). Ursache: ~200 px/Bild (14232/593706 = 2.4 %) liegen im change_mask, aber ausserhalb der Schreibmaske (box_mask & territory: 9052 in Box / 5180 ausserhalb). Der echte Lauf schreibt sie nicht (bleibt Original), die Rekonstruktion dunkelte sie ab — begruendet, nicht 0.
 - golden_game2.md5 aus echtem Lauf neu geschrieben: 60 PE geaendert (Flag), 60 FD geaendert (vorheriger Sibling-Bank-Drift, nicht vom Flag; FD ctrl==flagon 129/130 = deterministisch). Overlays C2_mirror8x_*, C3_flip8x_*.
+
+## Bank-Drift-Check 2026-12-16 (reine Messung, nichts zurückgedreht)
+- frame_donor_members.json zuletzt 2026-11-30 00:37:31 (Swap mit .bak_families in derselben Sekunde); Unterschied: identische 107 Familien/Donors/Tiles, 77 Familien mit geänderten Member-Listen (1179 vs 1103 Einträge).
+- FD-Drift GAME4_ctrl vs golden_game1 = 61 Bilder (60 = exakt die PE-Kandidaten, + m000_005); Liste in drift_images.tsv.
+- Ursache ist NICHT die Bank: FD-only ohne --game — bak-Wiederherstellung (temporäre Bank-Kopie): 130/130 bitidentisch zu golden_fix1, aktueller Bank: 130/130, beide Runs diff 0 → Bankwechsel ist FD-output-neutral.
+- Echte Ursache der GAME4_ctrl/flagon-Drift: Lauf ohne --class-donor-map (Rekonstruktion ohne Map reproduziert ctrl 129/130, nomap vs golden = 60); m000_005 = Einmal-Abweichung nur im ctrl-Run (flagon/GAME3/GOLDEN/FIX_1 = golden; nicht flag-bedingt).
+- Kein golden_bank2 nötig — Goldens gelten unter beiden Bank-Zuständen; Bank unangetastet. golden_game1/game2/fix1.md5 nach golden/ kopiert und eingecheckt.
