@@ -70,3 +70,13 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
   Median 0.323 / max 0.354; Rest-Tinte im Banner-Median 57% (34-68%), mittl. 9470 px.
 - FD entfernt Banner-Text nicht; Scores mittelmassig => eigenes Banner-Verfahren scheint
   sinnvoll (detect() lehnt Banner aktuell ab, Spiegelnaht aussen). Beispiele: banner_example_*.
+
+
+## Banner-Frage (GM_CHECK: banner5_*)
+- 5 Banner (m006_000/016, m007_000/016, m008_010) 3x: Original|FD|Diff|Tintenmaske ->
+  banner5_*_3x.png; Statistik banner5_text_share.tsv.
+- Schaetzung: verbliebene Tinte ~100% Rahmen/Ornament (vollhohe gerahmte Bloecke), Text 0%.
+  Quelle hat Text (m006_000: 7194 Text / 11614 Rahmen px; m008_010: 8640/4084), FD-Rest nur
+  Rahmen => FD hat Banner-Text bereits entfernt.
+- Anomalie-Test saturiert (100% anomal): Rahmen weicht ebenfalls ab; Kriterium = Geometrie.
+- Fazit: eigenes Banner-Textverfahren hat kaum Resttext zu entfernen; Restfehler = Rahmen.
