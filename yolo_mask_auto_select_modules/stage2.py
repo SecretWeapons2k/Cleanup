@@ -53,6 +53,8 @@ from .cells import CELLS_VERSION, SPLIT_REGIONS_BY_CELLS
 from .donor import MISS_FIELDS, DonorBank, explain_no_donor, find_donors, stamp
 from .siblings import SiblingBank, SiblingResult, find_tiles, frame_donor_fill, load_class_donor_map, sibling_fill
 from . import siblings_v1
+from . import game_methods
+from .game_methods.registry import detect_states as game_detect_states
 from .lama_cell import make_jobs, merge_integrity, paste_region
 from .regions import plan_regions, region_window
 from .reports import write_csv_with_union_fields
@@ -212,6 +214,10 @@ METHODS: dict[str, tuple[str, MaskFn]] = {
     "SIBLING": ("sibling", lambda rgb, a, b: boxes_union_mask(b, rgb.shape[1], rgb.shape[0])),
     # Frozen earlier version of SIBLING (before the glow rework, no bank) to compare both in the ranker.
     "SIBLING_V1": ("sibling_v1", lambda rgb, a, b: boxes_union_mask(b, rgb.shape[1], rgb.shape[0])),
+    # Game-specific method (game_methods/): thin adapter on detect()/clean() of the game script.
+    # Opt-in via --game <slug> only; never in DEFAULT_METHODS. Mask = panel bounding boxes the
+    # method may change (detect() filtered per image in main()).
+    "PANEL_ECKTAG": ("game_panel_ecktag", lambda rgb, a, b: game_methods.yabai_fukushuu_yami_site.panel_ecktag_entfernen.change_mask(rgb, a)),
 }
 # SMART_TELEA / SMART_R4_TELEA were removed after the stage-2 ranking: they never rescued a region.
 
@@ -222,9 +228,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--labels", type=Path, default=None, help="gate_labels CSV; regions labelled 'unusable' are always included")
     p.add_argument("--select", choices=("nonflat", "all", "unusable"), default="nonflat",
                    help="nonflat: structured+mixed surroundings (+ labelled unusable); all: every region; unusable: labelled only")
-    DEFAULT_METHODS = [m for m in METHODS if not m.startswith("SIBLING") and m != "FRAME_DONOR"]      # SIBLING* are opt-in (experimental, see siblings.py)
+    DEFAULT_METHODS = [m for m in METHODS if not m.startswith("SIBLING") and m not in ("FRAME_DONOR", "PANEL_ECKTAG")]      # SIBLING*/FRAME_DONOR/PANEL_ECKTAG are opt-in (game method via --game)
     p.add_argument("--methods", default=",".join(DEFAULT_METHODS),
-                   help="Comma-separated subset of: " + ", ".join(METHODS) + " (default: all except SIBLING, SIBLING_V1, FRAME_DONOR)")
+                   help="Comma-separated subset of: " + ", ".join(METHODS) + " (default: all except SIBLING, SIBLING_V1, FRAME_DONOR; "
+                        "PANEL_ECKTAG is game-specific: use --game)")
+    p.add_argument("--game", default=None, choices=game_methods.registry.known_games(),
+                   help="Game slug: adds its specific method(s) as extra candidates (opt-in, no bonus; "
+                        "default: no game => no game methods, output unchanged)")
     p.add_argument("--images-dir", type=Path, default=DEFAULT_IMAGES_DIR)
     p.add_argument("--anchors", type=Path, default=DEFAULT_ANCHORS_CSV)
     p.add_argument("--protected-zones", type=Path, default=DEFAULT_PROTECTED_ZONES_CSV)
@@ -491,6 +501,19 @@ def process_image(
                 parts, dup_same, dup_conflict = _dedup_stamp_parts(name, stamp_parts)
                 f_rgb, f_alpha, owner = _write_by_footprint(original_rgb, original_alpha, parts)
                 wbf_stats = (name, owner, f_alpha.copy(), len(parts), dup_same, dup_conflict)
+        elif filler == "game_panel_ecktag":
+            # Game method: clean() computes its own result on the whole image; only pixels inside
+            # the method's change mask (panel bboxes) may change. Alpha may change there (tag removal).
+            from .game_methods.yabai_fukushuu_yami_site import panel_ecktag_entfernen as _gm
+            f_rgb, f_alpha = original_rgb.copy(), original_alpha.copy()
+            o_rgb, o_alpha, chg = _gm.clean(original_rgb, original_alpha)
+            write_m = mask & chg
+            f_rgb[write_m] = o_rgb[write_m]
+            f_alpha[write_m] = o_alpha[write_m]
+            stamped = write_m.copy()
+            masks[method] = stamped              # only regions that really changed keep a tile
+            n_stamp_records = 1 if stamped.any() else 0   # method changes alpha: islands run as for stamped methods
+            integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
         elif filler in ("sibling", "sibling_v1"):
             f_rgb, f_alpha = original_rgb.copy(), original_alpha.copy()
             stamped = np.zeros(mask.shape, dtype=bool)
@@ -571,7 +594,7 @@ def process_image(
             region_mask = masks[method][sl] & terr
             if not region_mask.any():
                 continue                         # this method changes nothing here: no tile
-            if box_px and METHODS[method][0] not in ("donor", "sibling", "sibling_v1", "frame_donor") and method != "BOX_CELL" and int(region_mask.sum()) >= BOX_LIKE_COVERAGE * box_px:
+            if box_px and METHODS[method][0] not in ("donor", "sibling", "sibling_v1", "frame_donor", "game_panel_ecktag") and method != "BOX_CELL" and int(region_mask.sum()) >= BOX_LIKE_COVERAGE * box_px:
                 entry["skipped_box_like"].append(method)
                 continue                         # Box-only in disguise: no new information
             other = masks[method][sl] & ~terr
@@ -611,6 +634,10 @@ def main(argv: list[str] | None = None) -> int:
         unknown = [m for m in methods if m not in METHODS]
         if unknown or not methods:
             raise ValueError(f"Unknown/empty --methods: {unknown or args.methods!r}; available: {', '.join(METHODS)}")
+        if args.game and "PANEL_ECKTAG" not in methods:      # game method: opt-in, appended; detect() filters per image
+            methods.append("PANEL_ECKTAG")
+        if "PANEL_ECKTAG" in methods and not args.game:
+            raise ValueError("PANEL_ECKTAG ist spielespezifisch: nur ueber --game <slug> waehlbar (Opt-in, keine Bonuswertung)")
         if "FRAME_DONOR" in methods and not args.sibling_bank:
             raise ValueError("FRAME_DONOR needs --sibling-bank DIR with approved frames (python -m yolo_mask_auto_select_modules.frame_donors approve ...)")
         load_class_donor_map(args.class_donor_map)      # off by default: no map, old behaviour
@@ -659,6 +686,7 @@ def main(argv: list[str] | None = None) -> int:
 
     all_rows: list[dict[str, Any]] = []
     box_like_skipped = 0
+    game_misses: list[dict[str, str]] = []     # image, method, reason: game method not applicable per image
     bank = DonorBank(args.donor_bank, learn=args.donor_bank_learn) if args.donor_bank else None
     sibling_bank = SiblingBank(args.sibling_bank, learn=args.sibling_bank_learn) if args.sibling_bank else None
     if sibling_bank is not None:
@@ -695,7 +723,17 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 territory_sel = np.isin(plan.territory, list(sel))
                 masks: dict[str, np.ndarray] = {}
-                for m in methods:
+                if "PANEL_ECKTAG" in methods and args.game:      # detect() pro Bild: nicht anwendbar => kein Kandidat, Grund geloggt
+                    states = {mod.METHOD["id"]: (ok, reason) for mod, ok, reason in game_detect_states(rgb, alpha, args.game)}
+                    if "PANEL_ECKTAG" not in states or not states["PANEL_ECKTAG"][0]:
+                        game_misses.append({"image": name, "method": "PANEL_ECKTAG",
+                                            "reason": states.get("PANEL_ECKTAG", (False, "detect fehlgeschlagen"))[1]})
+                        methods_eff = [m for m in methods if m != "PANEL_ECKTAG"]
+                    else:
+                        methods_eff = methods
+                else:
+                    methods_eff = methods
+                for m in methods_eff:
                     mask = np.asarray(METHODS[m][1](rgb, alpha, boxes), dtype=bool) & box_mask & territory_sel
                     if mask.any():
                         masks[m] = mask
@@ -767,6 +805,9 @@ def main(argv: list[str] | None = None) -> int:
     no_alternative = sorted((img, k) for img, regs in selection.items() for k in regs if (img, k) not in have)
     (output_dir / "regions_without_alternative.csv").write_text(
         "image,region\n" + "".join(f"{img},{k}\n" for img, k in no_alternative), encoding="utf-8")
+    if args.game:
+        with open(output_dir / "game_method_misses.csv", "w", encoding="utf-8") as f:
+            f.write("image,method,reason\n" + "".join(f"{r['image']},{r['method']},{r['reason'].replace(',', ';')}\n" for r in game_misses))
     bank_new = bank.save() if bank is not None else 0
     sibling_new = sibling_bank.save() if sibling_bank is not None else 0
     stats = {"donor_bank": str(bank.path) if bank is not None else None,
@@ -777,10 +818,14 @@ def main(argv: list[str] | None = None) -> int:
              "images": len(names), "regions": n_regions, "methods": methods, "rows": len(all_rows),
              "regions_without_alternative": len(no_alternative),
              "select": args.select, "region_merge_px": merge_px, "method_tiles_skipped_box_like": box_like_skipped,
+             "game": args.game, "game_method_misses": len(game_misses),
              "seconds": {k: round(v, 2) for k, v in seconds.items()}, "total_seconds": round(time.perf_counter() - t_run, 2)}
     (output_dir / "stage2_run_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     print(f"\n=== STAGE 2 COMPLETE ===\nRegionen: {n_regions} | Ergebniszeilen: {len(all_rows)} | "
           f"als Box-only-Ersatz verworfen (Maske >= {int(BOX_LIKE_COVERAGE * 100)} % der Box): {box_like_skipped}")
+    if args.game:
+        print(f"Spiel-Methode: {args.game} | nicht anwendbar in {len(game_misses)} Bildern (game_method_misses.csv) | "
+             "Kandidat gewertet wie alle anderen (gleiche Kriterien, kein Bonus)")
     if no_alternative:
         print(f"{len(no_alternative)} Regionen ohne Alternative (alle Methoden Box-ähnlich): regions_without_alternative.csv "
               "- brauchen andere Methoden (z. B. YOLO-Masken / neue Füllung)")
