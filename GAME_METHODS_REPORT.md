@@ -42,3 +42,19 @@ Methode: `PANEL_ECKTAG` (Text/Etikett aus Panel-Sprites), Stage-2-Filler, Opt-in
 - Export-Roundtrip (export_game.py, Policy hybrid): RGB-/Alpha-Diff je Bild 0/0. Roher Vergleich
   gegen res zeigt Diffs nur unter Alpha=0 (Policy schreibt dort die Quelle) — kein Fehler.
 - Golden: survey/golden_game1.md5, 190 Eintraege (130 FRAME_DONOR + 60 PANEL_ECKTAG).
+
+## Nachpruefung 2 (echtes Scoring, GM_CHECK)
+- Echtes score_candidate (unveraendert, gleiches ImageMaskSet je Bild, nur Änderungsmaske
+  unterschiedlich): PANEL_ECKTAG gewinnt 18/60 (30%), FRAME_DONOR 42/60; mittlerer Abstand
+  0.068 (PE-Siege) bzw. 0.115 (FD-Siege). -> game_method_wins_real.tsv + Summary-JSON.
+- weightet score_candidate Alpha? JA: source_visible/final_visible = Alpha>16 fliessen
+  durch alle Komponenten.
+- Bewertungsflächen unterscheiden sich stark: PE mittl. 142157 px vs. FD 18524 px (7,7x),
+  Jaccard 0,05-0,20 (Median 0,13) -> Vergleich nicht flächenneutral; Proxy (973/977) zählte
+  nur Tinte-Pixel in der Region, echtes Score bestraft das grosse Ummalen des ganzen Panels.
+- Inhaltsverlust im Panel (geaendert, weder Korridor-Text noch Spiegelnaht-Ecke): 121639 px
+  über 60 Bilder, Max 4730 px (m005_011). -> game_method_content_loss.tsv, Top-5 contentloss_*_4x.png.
+- Banner-Misses: 60x Panel (0,0) 1056x71; tx1=1055 (Tinte ueber volle Breite) => Spiegelnaht
+  SX=1076/SY=348 aussenhalb => detect() lehnt ab. 6x-Vorschauen bannermiss_*_6x.png.
+- Sanity: 3 Bilder, Box-Abdeckung durch YOLO-Ref 0,97-0,99, box_on_ink 0,38-0,44, Maskensatz plausibel.
+- Dateien: ~/cleanup_compare/GM_CHECK/ (TSV, JSON, contentloss_*_4x.png, bannermiss_*_6x.png, sanity_*_overlay.png).
