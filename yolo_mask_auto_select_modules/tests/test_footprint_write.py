@@ -101,8 +101,8 @@ def test_territory_neighbour_frame_untouched():
 
 
 def test_donor_smaller_than_component_clears_only_the_component():
-    """(c) donor smaller than the tile: rows of the component outside the donor get alpha 0 (RGB stays the original),
-    every pixel outside the component is unchanged."""
+    """(c) donor smaller than the tile: component rows above the donor get alpha 0, rows below the donor keep their
+    original pixels (write-scope fix CLEAR_TILE_COMP_BELOW_FOOTPRINT=False); every pixel outside the component unchanged."""
     rgb, alpha = _sheet()
     foot = (70, 25, 99, 34)                                 # donor patch inside the strip asset
     rec = _rec(alpha, STRIP, foot, foot[3] - foot[1] + 1, foot[2] - foot[0] + 1, "donorB")
@@ -116,7 +116,8 @@ def test_donor_smaller_than_component_clears_only_the_component():
     assert out_alpha[above].sum() == 0, "the component rows above the donor keep their alpha"
     assert np.array_equal(out_rgb[above], rgb[above]), "RGB must stay the original one where only alpha was cleared"
     below = (slice(foot[3] + 1, STRIP[3] + 1), slice(STRIP[0], STRIP[2] + 1))
-    assert out_alpha[below].sum() == 0
+    assert np.array_equal(out_alpha[below], alpha[below]), "component rows below the donor keep their pixels (write-scope fix)"
+    assert np.array_equal(out_rgb[below], rgb[below]), "RGB below the donor stays the original"
     dot = (slice(22, 28), slice(60, 66))                    # hard core dot of the old asset inside the component
     assert out_alpha[dot].sum() == 0, "the old asset core outside the donor must be removed"
     assert out_alpha[foot[1]:foot[3] + 1, foot[0]:foot[2] + 1].min() == 255

@@ -74,6 +74,13 @@ WRITE_BY_FOOTPRINT = True
 # Check aid: print per image how many pixels of an OWNED area change again through remove_small_alpha_islands and
 # enforce_protection (both stay unchanged, they may still overwrite a written pixel).
 WRITE_BY_FOOTPRINT_CHECK = True
+# Write-scope fix (see ~/cleanup_compare/FIX_NOTES.md): CLEAR_TILE_COMP_BELOW_FOOTPRINT=False keeps a record's
+# tile-component pixels BELOW its own footprint bottom row (inside its tile rect) instead of zeroing them
+# (m000_005: the 真相 banners, 30,170 px); True reproduces the old behaviour bit-exactly. Pixels above/left/right
+# of the footprint keep the old rule either way. ISLANDS_ONLY_IF_STAMPED=True runs remove_small_alpha_islands only
+# for images with >=1 stamped record in this run (m000_003/004/007 keep their original specks); False = old behaviour.
+CLEAR_TILE_COMP_BELOW_FOOTPRINT = False
+ISLANDS_ONLY_IF_STAMPED = True
 
 
 def _record_window(rec, h: int, w: int):
@@ -165,6 +172,9 @@ def _write_by_footprint(original_rgb: np.ndarray, original_alpha: np.ndarray, re
             f_rgb[uy0 + py, ux0 + px] = patch[:, :3]
             f_alpha[uy0 + py, ux0 + px] = patch[:, 3]
         qy, qx = np.nonzero(own & comp & ~foot)             # the cell's own asset: alpha 0, original RGB kept
+        if qy.size and not CLEAR_TILE_COMP_BELOW_FOOTPRINT and rec.foot is not None:
+            kept = (uy0 + qy) <= rec.foot[3]                # rows below the footprint bottom keep their pixels
+            qy, qx = qy[kept], qx[kept]
         if qy.size:
             f_alpha[uy0 + qy, ux0 + qx] = 0
     return f_rgb, f_alpha, owner
@@ -363,6 +373,7 @@ def process_image(
     for method, mask in masks.items():
         filler = METHODS[method][0]
         wbf_stats: tuple | None = None            # per method: (name, owner map, alpha before islands, records, dup counts)
+        n_stamp_records = 0                       # stamped parts of this method (frame_donor): gates ISLANDS_ONLY_IF_STAMPED
         rep = groups.get(method, method)
         if rep != method:                       # identical mask to an earlier LaMa method
             results[method] = results[rep]
@@ -472,6 +483,7 @@ def process_image(
                 sibling_meta[(method, k)] = res.meta
                 stamp_parts.extend(res.parts)
             masks[method] = stamped                          # only regions that really got a donor keep a tile
+            n_stamp_records = len(stamp_parts)
             integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
             if WRITE_BY_FOOTPRINT:
                 # Nothing but a stamped footprint and the stamped cell's own tile component may change a pixel: the
@@ -512,7 +524,8 @@ def process_image(
             f_rgb[mask] = t_rgb[mask]
             f_alpha[mask] = t_alpha[mask]
             integrity[method] = {"lama_size_mismatch": 0.0, "lama_outside_mean": 0.0, "lama_outside_frac_gt8": 0.0}
-        f_rgb, f_alpha, _ = remove_small_alpha_islands(f_rgb, f_alpha, original_alpha, protected=protected)
+        if not (ISLANDS_ONLY_IF_STAMPED and n_stamp_records == 0):   # nothing stamped here: the image keeps its original specks
+            f_rgb, f_alpha, _ = remove_small_alpha_islands(f_rgb, f_alpha, original_alpha, protected=protected)
         wbf_islands = _wbf_changed(wbf_stats, f_alpha) if (WRITE_BY_FOOTPRINT and wbf_stats is not None) else 0
         enforce_protection(f_rgb, f_alpha, original_rgb, original_alpha, protected)
         if WRITE_BY_FOOTPRINT and wbf_stats is not None and WRITE_BY_FOOTPRINT_CHECK:
